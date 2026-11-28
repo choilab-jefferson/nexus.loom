@@ -100,16 +100,40 @@ func EstimateTotalTokens(prefix PrefixHeader, msgs []Message) int {
 	return total
 }
 
+// CompactionOptions configures CompactMessagesWithOptions.
+type CompactionOptions struct {
+	MaxContextTokens int
+	KeepRecentMsgs   int
+	KeepRecentTokens int
+	CurrentTokens    int
+	Force            bool
+}
+
 // CompactMessages enforces Invariant I3 (Prefix-Preserving Pre-Send Compaction).
 // When total estimated tokens exceed maxContextTokens, older `tool` messages outside the
 // last keepRecent messages are deterministically folded into a compact summary stub while
 // preserving PrefixHeader and the initial user task prompt untouched.
 func CompactMessages(prefix PrefixHeader, msgs []Message, maxContextTokens int, keepRecent int) ([]Message, CompactionStats) {
+	return CompactMessagesWithOptions(prefix, msgs, CompactionOptions{
+		MaxContextTokens: maxContextTokens,
+		KeepRecentMsgs:   keepRecent,
+	})
+}
+
+// CompactMessagesWithOptions is CompactMessages with optional provider-reported token
+// count (CurrentTokens), token-sized recent window (KeepRecentTokens), and Force (for
+// overflow recovery).
+func CompactMessagesWithOptions(prefix PrefixHeader, msgs []Message, opts CompactionOptions) ([]Message, CompactionStats) {
+	keepRecent := opts.KeepRecentMsgs
 	if keepRecent < 0 {
 		keepRecent = 0
 	}
 	pHash := prefix.PrefixHash()
-	tokensBefore := EstimateTotalTokens(prefix, msgs)
+	estBefore := EstimateTotalTokens(prefix, msgs)
+	effectiveBefore := estBefore
+	if opts.CurrentTokens > effectiveBefore {
+		effectiveBefore = opts.CurrentTokens
+	}
 
 	out := make([]Message, len(msgs))
 	for i := range msgs {
@@ -124,38 +148,68 @@ func CompactMessages(prefix PrefixHeader, msgs []Message, maxContextTokens int, 
 	stats := CompactionStats{
 		Compacted:    false,
 		FoldedCount:  0,
-		TokensBefore: tokensBefore,
-		TokensAfter:  tokensBefore,
+		TokensBefore: effectiveBefore,
+		TokensAfter:  effectiveBefore,
 		PrefixHash:   pHash,
 	}
 
-	if maxContextTokens <= 0 || tokensBefore <= maxContextTokens {
+	if !opts.Force && (opts.MaxContextTokens <= 0 || effectiveBefore <= opts.MaxContextTokens) {
 		return out, stats
 	}
 
 	cutoff := len(out) - keepRecent
+	if opts.KeepRecentTokens > 0 {
+		recentTok := 0
+		cutoff = len(out)
+		for i := len(out) - 1; i >= 1; i-- {
+			recentTok += EstimateMessageTokens(out[i])
+			cutoff = i
+			if recentTok >= opts.KeepRecentTokens {
+				break
+			}
+		}
+	}
 	if cutoff < 0 {
 		cutoff = 0
 	}
 
-	for i := 0; i < cutoff; i++ {
-		if EstimateTotalTokens(prefix, out) <= maxContextTokens {
-			break
+	scale := 1.0
+	if estBefore > 0 && effectiveBefore > estBefore {
+		scale = float64(effectiveBefore) / float64(estBefore)
+	}
+	scaledTotal := func(cur []Message) int {
+		est := EstimateTotalTokens(prefix, cur)
+		if scale <= 1.0 {
+			return est
 		}
-		// Never mutate initial user prompt (i == 0 and role == "user") or non-tool messages.
-		if out[i].Role != "tool" {
-			continue
-		}
-		if out[i].Elided {
-			continue
-		}
-		out[i].Content = foldToolContent(i+1, out[i].Content)
-		out[i].Elided = true
-		stats.Compacted = true
-		stats.FoldedCount++
+		return int(float64(est)*scale + 0.5)
 	}
 
-	stats.TokensAfter = EstimateTotalTokens(prefix, out)
+	foldRange := func(limit int) {
+		for i := 0; i < limit; i++ {
+			if !opts.Force && opts.MaxContextTokens > 0 && scaledTotal(out) <= opts.MaxContextTokens {
+				break
+			}
+			// Never mutate initial user prompt or non-tool messages.
+			if out[i].Role != "tool" {
+				continue
+			}
+			if out[i].Elided {
+				continue
+			}
+			out[i].Content = foldToolContent(i+1, out[i].Content)
+			out[i].Elided = true
+			stats.Compacted = true
+			stats.FoldedCount++
+		}
+	}
+
+	foldRange(cutoff)
+	if opts.Force && !stats.Compacted && cutoff < len(out)-1 {
+		foldRange(len(out) - 1)
+	}
+
+	stats.TokensAfter = scaledTotal(out)
 	return out, stats
 }
 

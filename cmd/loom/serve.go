@@ -583,7 +583,9 @@ func (s *server) runTurn(ctx context.Context, reqID string, tc *turnCall) engine
 	spec := s.cfg.Base
 	spec.TaskID, spec.Agent = reqID, "worker"
 	spec.Instruction, spec.SeedFiles = tc.instruction, tc.seedFiles
-	spec.MaxContextTokens = s.cfg.MaxContextTokens
+	if s.cfg.MaxContextTokens > 0 {
+		spec.MaxContextTokens = s.cfg.MaxContextTokens
+	}
 	var resume *engine.Checkpoint
 	meta := runMeta{Workspace: s.cfg.Workspace, Provider: s.cfg.ProviderName, Model: s.cfg.ModelName, PHI: s.pol.PHIMode, Trace: tc.trace}
 	if tc.resume != nil {
@@ -946,7 +948,6 @@ func runServe(args []string) int {
 	providerName := fs.String("provider", "auto", "model provider (auto|ollama|openai|anthropic|gemini|google-agent-platform|typesafe|mock)")
 	modelName := fs.String("model", "", "model identifier")
 	maxAgentTurns := fs.Int("max-agent-turns", 8, "maximum agent turns inside one user turn")
-	maxContextTokens := fs.Int("max-context-tokens", 28000, "pre-send compaction token ceiling")
 	maxTurns := fs.Int("max-turns", 0, "maximum user turns for the whole serve session (0 = unlimited); exhaustion exits 4")
 	maxWall := fs.Duration("max-wall", 0, "wall-clock budget for the serve session, e.g. 2h (0 = none); exhaustion exits 4")
 	idle := fs.Duration("idle-timeout", 0, "exit 0 after this long without a message (0 = never)")
@@ -980,7 +981,7 @@ func runServe(args []string) int {
 	defer stop()
 	return serveLoop(ctx, serveConfig{
 		BusDir: *busDir, Name: *name, Workspace: *workspace, ProviderName: *providerName, ModelName: *modelName,
-		PHI: *phiFlag, NoAgentsMD: *noAgentsMD, Base: base, MaxContextTokens: *maxContextTokens,
+		PHI: *phiFlag, NoAgentsMD: *noAgentsMD, Base: base, MaxContextTokens: base.MaxContextTokens,
 		MaxUserTurns: *maxTurns, MaxWall: *maxWall, IdleTimeout: *idle, OnJobExit: *onJobExit, ReportTo: *reportTo,
 		Poll: *poll, TraceDir: *traceDir, NotifyTCP: *notifyTCP,
 	})

@@ -13,18 +13,22 @@ import (
 )
 
 // contextFlags are --context-in / --context-out (run and prompt mode).
-type contextFlags struct{ in, out *string }
+type contextFlags struct{ in, out, pack *string }
 
 func addContextFlags(fs *flag.FlagSet) contextFlags {
 	return contextFlags{
-		in:  fs.String("context-in", "", "continue from a loom.context.v1 JSON file (\"-\" = stdin); the new -p prompt is appended"),
-		out: fs.String("context-out", "", "write the updated loom.context.v1 JSON here after the run (\"-\" = stdout; result then goes to stderr)"),
+		in:   fs.String("context-in", "", "continue from a loom.context.v1 JSON file (\"-\" = stdin); the new -p prompt is appended"),
+		pack: fs.String("context-pack", "", "inject an IKB context-pack text file (\"-\" = stdin) into the cached prefix, before the instruction"),
+		out:  fs.String("context-out", "", "write the updated loom.context.v1 JSON here after the run (\"-\" = stdout; result then goes to stderr)"),
 	}
 }
 
 func (c contextFlags) apply(spec *engine.TaskSpec) {
 	if *c.in != "" {
 		spec.ContextIn = *c.in
+	}
+	if *c.pack != "" {
+		spec.ContextPack = *c.pack
 	}
 	if *c.out != "" {
 		spec.ContextOut = *c.out
@@ -84,4 +88,22 @@ func resultWriter(contextOut string) io.Writer {
 		return os.Stderr
 	}
 	return os.Stdout
+}
+
+// loadContextPack reads a context-pack ("-" = stdin) as opaque text; loom has no IKB client.
+func loadContextPack(path string) (string, error) {
+	var r io.Reader = os.Stdin
+	if path != "-" {
+		f, err := os.Open(path)
+		if err != nil {
+			return "", fmt.Errorf("cannot read context pack %q: %v", path, err)
+		}
+		defer f.Close()
+		r = f
+	}
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return "", fmt.Errorf("cannot read context pack %q: %v", path, err)
+	}
+	return strings.TrimSpace(string(raw)), nil
 }

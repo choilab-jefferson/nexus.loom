@@ -57,6 +57,8 @@ Core flags:
   --model string       model identifier
   --workspace dir      workspace root (default ".")
   --max-turns N        maximum agent turns (default 8)
+  --turn-warning W     warn W turns before --max-turns (default 5; 0 disables warn notice)
+  --no-turn-notices    disable both warn and final-turn notices
   --allow-cmd "cmd.."  allowlisted command prefix (repeatable)
   --tools a,b          expose only these built-in tools (repeatable; default all;
                        run_command is never exposed without an --allow-cmd)
@@ -66,11 +68,17 @@ Core flags:
   --max-disallowed-tool-requests N  end with status constraint_failure (exit 1) when one tool
                        is refused more than N times (not exposed / not allowlisted /
                        path_not_allowed); unset = no limit
+  --max-consecutive-tool-errors N   end with tool_error_strikes (exit 1) after N consecutive
+                       tool errors (0 = unlimited, default 0)
   --max-total-tokens N, --deadline 90s, --max-tool-calls N   budgets (0 = unlimited)
-  --max-output-tokens N per-response output cap (flag > spec > LOOM_MAX_OUTPUT_TOKENS > 8192)
+  --max-output-tokens N per-response output cap (flag > spec > model-config > LOOM_MAX_OUTPUT_TOKENS > 8192)
+  --max-context-tokens N  compaction threshold (flag > spec > context_window-reserve_tokens > LOOM_MAX_CONTEXT_TOKENS > 28000)
+  --reserve-tokens N    headroom reserved for output + turn growth (flag > spec > model-config)
+  --model-config F      JSON file of per-model budgets (or LOOM_MODEL_CONFIG)
   --max-cmd-timeout S   run_command timeout_s clamp: seconds or 10m (flag > spec > LOOM_MAX_CMD_TIMEOUT > 300)
   --pass-env NAME[,NAME|PREFIX*]  extra env for run_command children (repeatable; secret names only by exact match)
   --context-in F, --context-out F  continue from / write a loom.context.v1 file ("-" = stdin/stdout)
+  --context-pack F     inject an IKB context-pack text file ("-" = stdin) into the cached prefix
   --trace file         JSONL trace path
   --json               emit result as JSON
   --no-agents-md       do not load AGENTS.md into the prompt (or LOOM_NO_AGENTS_MD=1)
@@ -117,14 +125,20 @@ func runMain(args []string) int {
 
 // budgetFlags registers the budget flags shared by run, prompt mode and resume.
 type budgetFlags struct {
-	maxTotalTokens *int
-	deadline       *time.Duration
-	maxToolCalls   *int
-	maxOutput      *int
-	maxCmdTimeout  *int
-	passEnv        *multiStringFlag
-	maxToolResult  *int
-	keepToolResult *int
+	maxTotalTokens    *int
+	deadline          *time.Duration
+	maxToolCalls      *int
+	maxOutput         *optionalIntFlag
+	maxContextTokens  *optionalIntFlag
+	reserveTokens     *optionalIntFlag
+	modelConfig       *string
+	maxCmdTimeout     *int
+	passEnv           *multiStringFlag
+	maxToolResult     *int
+	keepToolResult    *int
+	turnWarning       *optionalIntFlag
+	noTurnNotices     *bool
+	maxConsecToolErrs *optionalIntFlag
 }
 
 func addBudgetFlags(fs *flag.FlagSet) budgetFlags {
@@ -132,16 +146,53 @@ func addBudgetFlags(fs *flag.FlagSet) budgetFlags {
 	fs.Var(&passEnv, "pass-env", "extra env var(s) for run_command children: NAME[,NAME|PREFIX*] (repeatable; secrets only by exact name)")
 	maxCmdTimeout := new(int)
 	fs.Var((*secondsFlag)(maxCmdTimeout), "max-cmd-timeout", "upper clamp for run_command timeout_s: seconds (600) or duration (10m) (0 = spec, then LOOM_MAX_CMD_TIMEOUT, then 300)")
+	maxOutput := &optionalIntFlag{}
+	fs.Var(maxOutput, "max-output-tokens", "per-response output token cap (flag > spec > model-config > LOOM_MAX_OUTPUT_TOKENS > 8192)")
+	maxContextTokens := &optionalIntFlag{}
+	fs.Var(maxContextTokens, "max-context-tokens", "pre-send compaction token ceiling (flag > spec > model-config > LOOM_MAX_CONTEXT_TOKENS > 28000)")
+	reserveTokens := &optionalIntFlag{}
+	fs.Var(reserveTokens, "reserve-tokens", "headroom tokens reserved for response and turn growth (flag > spec > model-config)")
+	turnWarning := &optionalIntFlag{}
+	fs.Var(turnWarning, "turn-warning", "emit a notice W turns before --max-turns (default 5; 0 disables warn notice)")
+	maxConsecToolErrs := &optionalIntFlag{}
+	fs.Var(maxConsecToolErrs, "max-consecutive-tool-errors", "end with tool_error_strikes (exit 1) after N consecutive tool errors (0 = unlimited, default 0)")
 	return budgetFlags{
-		maxCmdTimeout:  maxCmdTimeout,
-		passEnv:        &passEnv,
-		maxOutput:      fs.Int("max-output-tokens", 0, "per-response output token cap (0 = spec, then LOOM_MAX_OUTPUT_TOKENS, then 8192)"),
-		maxTotalTokens: fs.Int("max-total-tokens", 0, "cumulative prompt+completion token budget (0 = unlimited)"),
-		deadline:       fs.Duration("deadline", 0, "wall-clock deadline for the run, e.g. 90s (0 = none)"),
-		maxToolCalls:   fs.Int("max-tool-calls", 0, "reject a model turn returning more tool calls than this (0 = unlimited)"),
-		maxToolResult:  fs.Int("max-tool-result-bytes", 0, "cap each tool result fed back to the model, bytes (0 = spec, then 16384; clamped to 256..262144)"),
-		keepToolResult: fs.Int("keep-tool-results", 0, "keep only the last K tool results verbatim, older ones become their first lines (0 = spec, then keep all)"),
+		maxCmdTimeout:     maxCmdTimeout,
+		passEnv:           &passEnv,
+		maxOutput:         maxOutput,
+		maxContextTokens:  maxContextTokens,
+		reserveTokens:     reserveTokens,
+		modelConfig:       fs.String("model-config", "", "path to per-model budgets JSON file (fallback: LOOM_MODEL_CONFIG)"),
+		maxTotalTokens:    fs.Int("max-total-tokens", 0, "cumulative prompt+completion token budget (0 = unlimited)"),
+		deadline:          fs.Duration("deadline", 0, "wall-clock deadline for the run, e.g. 90s (0 = none)"),
+		maxToolCalls:      fs.Int("max-tool-calls", 0, "reject a model turn returning more tool calls than this (0 = unlimited)"),
+		maxToolResult:     fs.Int("max-tool-result-bytes", 0, "cap each tool result fed back to the model, bytes (0 = spec, then 16384; clamped to 256..262144)"),
+		keepToolResult:    fs.Int("keep-tool-results", 0, "keep only the last K tool results verbatim, older ones become their first lines (0 = spec, then keep all)"),
+		turnWarning:       turnWarning,
+		noTurnNotices:     fs.Bool("no-turn-notices", false, "disable turn-cap warning and final-turn notices"),
+		maxConsecToolErrs: maxConsecToolErrs,
 	}
+}
+
+func (b budgetFlags) overrides() engine.BudgetOverrides {
+	var ov engine.BudgetOverrides
+	if b.maxContextTokens != nil && b.maxContextTokens.v != nil {
+		ov.MaxContextTokens = b.maxContextTokens.v
+	}
+	if b.maxOutput != nil && b.maxOutput.v != nil {
+		ov.MaxOutputTokens = b.maxOutput.v
+	}
+	if b.reserveTokens != nil && b.reserveTokens.v != nil {
+		ov.ReserveTokens = b.reserveTokens.v
+	}
+	return ov
+}
+
+func (b budgetFlags) modelConfigPath() string {
+	if b.modelConfig != nil {
+		return *b.modelConfig
+	}
+	return ""
 }
 
 // apply overlays explicitly-set (non-zero) budget flags onto the task constraints.
@@ -158,14 +209,29 @@ func (b budgetFlags) apply(spec *engine.TaskSpec) {
 	if *b.maxCmdTimeout > 0 {
 		spec.Constraints.MaxCmdTimeoutSec = *b.maxCmdTimeout
 	}
-	if *b.maxOutput > 0 {
-		spec.Constraints.MaxOutputTokens = *b.maxOutput
+	if b.maxOutput != nil && b.maxOutput.v != nil && *b.maxOutput.v > 0 {
+		spec.Constraints.MaxOutputTokens = *b.maxOutput.v
+	}
+	if b.maxContextTokens != nil && b.maxContextTokens.v != nil && *b.maxContextTokens.v > 0 {
+		spec.MaxContextTokens = *b.maxContextTokens.v
+	}
+	if b.reserveTokens != nil && b.reserveTokens.v != nil && *b.reserveTokens.v > 0 {
+		spec.ReserveTokens = *b.reserveTokens.v
 	}
 	if *b.maxToolResult > 0 {
 		spec.Constraints.MaxToolResultBytes = *b.maxToolResult
 	}
 	if *b.keepToolResult > 0 {
 		spec.Constraints.KeepToolResults = *b.keepToolResult
+	}
+	if b.turnWarning != nil && b.turnWarning.v != nil {
+		spec.Constraints.TurnWarning = b.turnWarning.v
+	}
+	if b.noTurnNotices != nil && *b.noTurnNotices {
+		spec.Constraints.NoTurnNotices = true
+	}
+	if b.maxConsecToolErrs != nil && b.maxConsecToolErrs.v != nil {
+		spec.Constraints.MaxConsecutiveToolErrors = b.maxConsecToolErrs.v
 	}
 	for _, raw := range *b.passEnv {
 		for _, name := range strings.Split(raw, ",") {
@@ -312,7 +378,7 @@ func capabilitiesMap() map[string]any {
 		"spec_version":       "0.1",
 		"invariants":         []string{"I1", "I2", "I3", "I4"},
 		"builtin_tools":      toolNames,
-		"providers":          []string{"ollama", "openai", "anthropic", "anthropic-api", "gemini", "gemini-api", "google-agent-platform", "typesafe", "mock", "mock2"},
+		"providers":          []string{"ollama", "openai", "anthropic", "anthropic-api", "gemini", "gemini-api", "google-agent-platform", "google-agent-platform-openai", "typesafe", "mock", "mock2"},
 		"subcommands":        []string{"run", "resume", "serve", "capabilities", "models", "version"},
 		"default_models":     defaultModels(),
 		"agents_md_autoload": true,
@@ -411,7 +477,7 @@ func runSubcommand(args []string) int {
 	capf.apply(&spec)
 	spec.Constraints.AllowCommands = append(spec.Constraints.AllowCommands, parseAllowCmds(allowCmds)...)
 
-	return executeSpec(spec, *workspace, *providerName, *modelName, *tracePath, *phiFlag, *noAgentsMD, *jsonFlag)
+	return executeSpec(spec, *workspace, *providerName, *modelName, *tracePath, *phiFlag, *noAgentsMD, *jsonFlag, bf.modelConfigPath(), bf.overrides())
 }
 
 func runPromptMode(args []string) int {
@@ -421,7 +487,6 @@ func runPromptMode(args []string) int {
 	providerName := fs.String("provider", "auto", "model provider (auto|ollama|openai|anthropic|gemini|google-agent-platform|typesafe|mock)")
 	modelName := fs.String("model", "", "model identifier")
 	maxTurns := fs.Int("max-turns", 8, "maximum agent turns")
-	maxContextTokens := fs.Int("max-context-tokens", 28000, "pre-send compaction token ceiling")
 	tracePath := fs.String("trace", "", "JSONL trace file path")
 	noAgentsMD := fs.Bool("no-agents-md", false, "disable automatic AGENTS.md loading into prefix")
 	phiFlag := fs.Bool("phi", false, "enforce PHI local-only model confinement")
@@ -447,11 +512,10 @@ func runPromptMode(args []string) int {
 	parsedAllow := parseAllowCmds(allowCmds)
 
 	spec := engine.TaskSpec{
-		SchemaVersion:    1,
-		TaskID:           "cli-oneshot",
-		Agent:            "worker",
-		Instruction:      *prompt,
-		MaxContextTokens: *maxContextTokens,
+		SchemaVersion: 1,
+		TaskID:        "cli-oneshot",
+		Agent:         "worker",
+		Instruction:   *prompt,
 		Constraints: engine.TaskConstraints{
 			MaxTurns:      *maxTurns,
 			AllowCommands: parsedAllow,
@@ -461,12 +525,16 @@ func runPromptMode(args []string) int {
 	cf.apply(&spec)
 	capf.apply(&spec)
 
-	return executeSpec(spec, *workspace, *providerName, *modelName, *tracePath, *phiFlag, *noAgentsMD, *jsonFlag)
+	return executeSpec(spec, *workspace, *providerName, *modelName, *tracePath, *phiFlag, *noAgentsMD, *jsonFlag, bf.modelConfigPath(), bf.overrides())
 }
 
-func executeSpec(spec engine.TaskSpec, workspace, providerName, modelName, tracePath string, phiFlag, noAgentsMD, jsonOut bool) int {
+func executeSpec(spec engine.TaskSpec, workspace, providerName, modelName, tracePath string, phiFlag, noAgentsMD, jsonOut bool, modelConfigPath string, budgetOv engine.BudgetOverrides) int {
 	if fi, err := os.Stat(workspace); err != nil || !fi.IsDir() {
 		fmt.Fprintf(os.Stderr, "loom error: invalid --workspace %q: not an accessible directory\n", workspace)
+		return policy.ExitHarnessErr
+	}
+	if spec.ContextPack == "-" && spec.ContextIn == "-" {
+		fmt.Fprintln(os.Stderr, "loom context error: --context-in and --context-pack cannot both read stdin")
 		return policy.ExitHarnessErr
 	}
 	var prior *engine.Context
@@ -490,13 +558,33 @@ func executeSpec(spec engine.TaskSpec, workspace, providerName, modelName, trace
 		}
 	}
 
+	if spec.ContextPack != "" {
+		pack, err := loadContextPack(spec.ContextPack)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "loom context error: %v\n", err)
+			return policy.ExitHarnessErr
+		}
+		if pack != "" {
+			spec.RepoSummary = strings.TrimSpace(spec.RepoSummary + "\n\n" + pack)
+		}
+	}
+
 	prov, err := buildProvider(providerName, modelName, pol.PHIMode)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loom provider error: %v\n", err)
 		return policy.ExitHarnessErr
 	}
 
-	meta := runMeta{Workspace: workspace, Provider: providerName, Model: modelName, PHI: pol.PHIMode, Trace: tracePath, ContextOut: spec.ContextOut}
+	meta := runMeta{
+		Workspace:       workspace,
+		Provider:        providerName,
+		Model:           modelName,
+		PHI:             pol.PHIMode,
+		Trace:           tracePath,
+		ContextOut:      spec.ContextOut,
+		ModelConfigPath: modelConfigPath,
+		BudgetOverrides: budgetOv,
+	}
 	if prior != nil {
 		// Metadata only: the checkpoint already carries the messages.
 		p := *prior
@@ -515,8 +603,10 @@ type runMeta struct {
 	Trace     string `json:"trace"`
 	// ContextOut / Prior let `loom resume` finish a context-continued run: Prior is the
 	// earlier context without its messages (runs and cumulative usage only).
-	ContextOut string          `json:"context_out,omitempty"`
-	Prior      *engine.Context `json:"prior,omitempty"`
+	ContextOut      string                 `json:"context_out,omitempty"`
+	Prior           *engine.Context        `json:"prior,omitempty"`
+	ModelConfigPath string                 `json:"model_config_path,omitempty"`
+	BudgetOverrides engine.BudgetOverrides `json:"budget_overrides,omitempty"`
 }
 
 type ckptFile struct {
@@ -562,7 +652,15 @@ func runAndReport(spec engine.TaskSpec, pol *policy.PolicyConfig, prov providers
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	opts := engine.RunOptions{Resume: resume, TracePath: meta.Trace, Context: ctxIn}
+	opts := engine.RunOptions{
+		Resume:          resume,
+		TracePath:       meta.Trace,
+		Context:         ctxIn,
+		ModelConfigPath: meta.ModelConfigPath,
+		ProviderName:    meta.Provider,
+		ModelName:       meta.Model,
+		BudgetOverrides: meta.BudgetOverrides,
+	}
 	if ctxIn == nil && meta.Prior != nil {
 		opts.PriorUsage, opts.PriorUserTurn = meta.Prior.CumulativeUsage, meta.Prior.UserTurn
 	}
@@ -642,6 +740,19 @@ func runResume(args []string) int {
 		return policy.ExitHarnessErr
 	}
 	cf.Meta.Trace = pos[0]
+	if mc := bf.modelConfigPath(); mc != "" {
+		cf.Meta.ModelConfigPath = mc
+	}
+	ov := bf.overrides()
+	if ov.MaxContextTokens != nil {
+		cf.Meta.BudgetOverrides.MaxContextTokens = ov.MaxContextTokens
+	}
+	if ov.MaxOutputTokens != nil {
+		cf.Meta.BudgetOverrides.MaxOutputTokens = ov.MaxOutputTokens
+	}
+	if ov.ReserveTokens != nil {
+		cf.Meta.BudgetOverrides.ReserveTokens = ov.ReserveTokens
+	}
 	spec := cf.Checkpoint.Spec
 	bf.apply(&spec)
 
@@ -676,6 +787,12 @@ func buildProvider(name, model string, phiMode bool) (providers.Provider, error)
 	case "gemini", "gemini-api":
 		p := providers.NewGeminiProvider("", "", model, phiMode)
 		return needKey(p, p.APIKey, phiMode, "GEMINI_API_KEY or GOOGLE_API_KEY")
+	case "google-agent-platform-openai", "gap-openai":
+		p, err := providers.NewGoogleAgentPlatformOpenAIProvider(model, phiMode)
+		if err != nil {
+			return nil, err
+		}
+		return needKey(p, p.APIKey, phiMode, "NEXUS_GOOGLE_AGENT_API_KEY")
 	case "google-agent-platform", "vertex":
 		p := providers.NewGoogleAgentPlatformProvider("", "", model, phiMode)
 		return needKey(p, p.APIKey, phiMode, "NEXUS_GOOGLE_AGENT_API_KEY")

@@ -143,7 +143,7 @@ func runLoomExpect2(t *testing.T, bin, ws, tr, want string) {
 	}
 }
 
-// Parallel runs may share one workspace (PI 2026-11-13: a team of members works in one project directory); only
+// Parallel runs may share one workspace (a team of members works in one project directory); only
 // writes to the same file are serialised, by a per-file lock in the write tools (pkg/tools).
 func TestParallelRunsShareAWorkspace(t *testing.T) {
 	if testing.Short() {

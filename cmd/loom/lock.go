@@ -7,7 +7,7 @@ import (
 )
 
 // acquireRunLocks locks the trace file (when non-empty) for the whole run. The workspace is not locked: parallel runs
-// may share one workspace (a team in one project directory, PI 2026-11-13); the write tools lock each file they write
+// may share one workspace (a team in one project directory); the write tools lock each file they write
 // (pkg/tools openLocked). On conflict it returns a one-line error.
 func acquireRunLocks(workspace, trace string) (release func(), err error) {
 	var rels []func()

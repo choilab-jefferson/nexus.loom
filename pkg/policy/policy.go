@@ -34,7 +34,7 @@ type ViolationError struct {
 type ViolationKind int
 
 const (
-	// KindFatal: path escape, symlink write, PHI refusal, etc. Always exit 2 (I4).
+	// KindFatal: PHI refusal, deny patterns, a path escape in PHI mode, etc. Always exit 2 (I4).
 	KindFatal ViolationKind = iota
 	// KindAllowlist: command not on the allow_commands list. Recoverable.
 	KindAllowlist
@@ -42,6 +42,10 @@ const (
 	KindEvalFlag
 	// KindPathNotAllowed: in-workspace path outside ReadAllow/WriteAllow. Recoverable.
 	KindPathNotAllowed
+	// KindPathEscape: a file-tool path outside the workspace root, or a write through a symlink. Recoverable: the
+	// model gets an error and the run continues; the attempt is traced (policy_violation_recovered) so the host can
+	// record and audit it. The OS sandbox around loom stays the hard boundary. Fatal only in PHI mode.
+	KindPathEscape
 )
 
 // String returns the trace/contract name of the kind.
@@ -53,6 +57,8 @@ func (k ViolationKind) String() string {
 		return "eval_flag"
 	case KindPathNotAllowed:
 		return "path_not_allowed"
+	case KindPathEscape:
+		return "path_escape"
 	default:
 		return "fatal"
 	}
@@ -60,7 +66,16 @@ func (k ViolationKind) String() string {
 
 // Recoverable reports whether the violation is returned to the model as a tool error.
 func (k ViolationKind) Recoverable() bool {
-	return k == KindAllowlist || k == KindEvalFlag || k == KindPathNotAllowed
+	return k == KindAllowlist || k == KindEvalFlag || k == KindPathNotAllowed || k == KindPathEscape
+}
+
+// escapeKind: a path escape is recoverable except in PHI mode, where it ends the run (a PHI-flagged task keeps the
+// strict boundary).
+func escapeKind(cfg *PolicyConfig) ViolationKind {
+	if cfg != nil && cfg.PHIMode {
+		return KindFatal
+	}
+	return KindPathEscape
 }
 
 // ViolationKindOf returns the Kind of err if it is or wraps a *ViolationError.
@@ -267,7 +282,7 @@ func ResolveScopedPath(workspace, target string, write bool, cfg *PolicyConfig) 
 
 	if write {
 		if fi, lerr := os.Lstat(candidate); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-			return "", &ViolationError{Reason: fmt.Sprintf("refusing to write through symlink %q", target)}
+			return "", &ViolationError{Reason: fmt.Sprintf("refusing to write through symlink %q", target), Kind: escapeKind(cfg)}
 		}
 	}
 
@@ -283,7 +298,7 @@ func ResolveScopedPath(workspace, target string, write bool, cfg *PolicyConfig) 
 	}
 	relSlash := filepath.ToSlash(rel)
 	if relSlash == ".." || strings.HasPrefix(relSlash, "../") || filepath.IsAbs(rel) {
-		return "", &ViolationError{Reason: fmt.Sprintf("path %q escapes workspace root", target)}
+		return "", &ViolationError{Reason: fmt.Sprintf("path %q escapes workspace root (file tools reach only the workspace; read outside data with a script)", target), Kind: escapeKind(cfg)}
 	}
 
 	var denyGlobs []string

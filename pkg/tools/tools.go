@@ -112,7 +112,7 @@ func BuiltinSchemas() []ToolSchema {
 		},
 		{
 			Name:        "read_file",
-			Description: "Read lines from a file within the workspace scope.",
+			Description: "Read lines from a file within the workspace scope. Output lines are numbered `N: `; a final `[loom: ...]` line gives the total text-line count (wc -l counts newline characters and is one less when a file has no trailing newline) and is not file content.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -445,6 +445,29 @@ func clampResult(raw string, isErr bool, maxBytes int) ToolResult {
 	}
 }
 
+// splitFileLines splits file bytes into lines matching wc -l semantics for
+// newline-terminated files: a trailing '\n' terminates the last line rather than
+// introducing a phantom empty element. If any CRLF sequences are present, trailing
+// '\r' bytes are stripped from each line and hasCRLF is true.
+func splitFileLines(data []byte) (lines []string, endsWithNewline bool, hasCRLF bool) {
+	if len(data) == 0 {
+		return nil, false, false
+	}
+	s := string(data)
+	hasCRLF = strings.Contains(s, "\r\n")
+	endsWithNewline = data[len(data)-1] == '\n'
+	lines = strings.Split(s, "\n")
+	if endsWithNewline {
+		lines = lines[:len(lines)-1]
+	}
+	if hasCRLF {
+		for i, l := range lines {
+			lines[i] = strings.TrimSuffix(l, "\r")
+		}
+	}
+	return lines, endsWithNewline, hasCRLF
+}
+
 func execReadFile(args map[string]any, cfg *policy.PolicyConfig) (string, error) {
 	relPath := getString(args, "path")
 	resolved, err := policy.ResolveScopedPath(cfg.Workspace, relPath, false, cfg)
@@ -456,29 +479,52 @@ func execReadFile(args map[string]any, cfg *policy.PolicyConfig) (string, error)
 		return "", err
 	}
 	cfg.Seen.Record(resolved, data) // the run has seen this content (write_file's stale guard)
-	lines := strings.Split(string(data), "\n")
+	lines, endsWithNewline, hasCRLF := splitFileLines(data)
+	total := len(lines)
+	if total == 0 {
+		return "[loom: empty file, 0 lines]", nil
+	}
 	startLine := getInt(args, "start_line", 1)
 	if startLine < 1 {
 		startLine = 1
+	}
+	if startLine > total {
+		unit := "lines"
+		if total == 1 {
+			unit = "line"
+		}
+		return fmt.Sprintf("[loom: start_line %d is past the end; file has %d %s]", startLine, total, unit), nil
 	}
 	maxLines := cfg.MaxReadLines
 	if maxLines <= 0 {
 		maxLines = 400
 	}
 	endLine := getInt(args, "end_line", startLine+maxLines-1)
+	if endLine < startLine {
+		endLine = startLine
+	}
 	if endLine-startLine+1 > maxLines {
 		endLine = startLine + maxLines - 1
 	}
-	if startLine > len(lines) {
-		return "", nil
-	}
-	if endLine > len(lines) {
-		endLine = len(lines)
+	if endLine > total {
+		endLine = total
 	}
 	var b strings.Builder
 	for i := startLine; i <= endLine; i++ {
 		fmt.Fprintf(&b, "%d: %s\n", i, lines[i-1])
 	}
+	var status string
+	if endLine < total {
+		status = fmt.Sprintf("continue with start_line=%d", endLine+1)
+	} else if endsWithNewline {
+		status = "file ends with a newline"
+	} else {
+		status = "no newline at end of file"
+	}
+	if hasCRLF {
+		status += "; CRLF line endings"
+	}
+	fmt.Fprintf(&b, "[loom: lines %d-%d of %d; %s]", startLine, endLine, total, status)
 	return b.String(), nil
 }
 
@@ -567,7 +613,7 @@ func execSearch(args map[string]any, cfg *policy.PolicyConfig) (string, error) {
 		if readErr != nil || isBinaryContent(data) {
 			return nil
 		}
-		lines := strings.Split(string(data), "\n")
+		lines, _, _ := splitFileLines(data)
 		for idx, line := range lines {
 			if re.MatchString(line) {
 				matches = append(matches, fmt.Sprintf("%s:%d:%s", filepath.ToSlash(rel), idx+1, line))
@@ -625,7 +671,7 @@ func execWriteFile(args map[string]any, cfg *policy.PolicyConfig) (string, error
 	defer f.Close()
 	rel := filepath.ToSlash(relPath)
 	if existed && cfg.Seen != nil {
-		// overwrite only what this run has seen as it is now (PI 2026-11-13: check right before the change)
+		// overwrite only what this run has seen as it is now (check right before the change)
 		cur, err := io.ReadAll(f)
 		if err != nil {
 			return "", err

@@ -21,7 +21,7 @@ Constants: `pkg/policy/policy.go:15-22`. Names map: `cmd/loom/main.go:130` (`exi
 | Code | `exit_codes` key | Meaning |
 |---|---|---|
 | 0 | `ok` | Success |
-| 1 | `task_failure` | Task failure (provider error, max turns, tool-error strikes, `constraint_failure`, ...) |
+| 1 | `task_failure` | Task failure (provider error, max turns, `tool_error_strikes` when `--max-consecutive-tool-errors` is set, `constraint_failure`, ...) |
 | 2 | `harness_or_policy_error` | Harness invariant or policy violation, bad flags |
 | 3 | `escalation_required` | Model called `escalate`; `EscalationPayload` JSON on stdout |
 | 4 | `budget_exhausted` | Token, deadline or tool-call budget exhausted |
@@ -37,6 +37,17 @@ After earendil-works/pi (`packages/coding-agent/src/core/tools/edit.ts`, `edit-d
 
 - `edit_file {path, edits: [{target, replacement}, ...]}` (legacy top-level `target`/`replacement`, and `oldText`/`newText` or `old_text`/`new_text` inside a block, are accepted). Under the file's write lock loom reads the file as it is now, finds every block, and writes once. Each `target` must occur exactly once: exact match first (CRLF and a BOM ignored), else a tolerant match that ignores trailing whitespace and maps typographic quotes, dashes and special spaces to ASCII (a tolerant match that ends a line also replaces that line's trailing whitespace). All blocks are matched against the current file, not against each other's results. Errors change nothing: `the target|edits[i] in <path> is empty`, `<target|edits[i]> not found in <path>: it must match the file exactly, including whitespace and line breaks (read the file again)`, `found N occurrences of <target|edits[i]> in <path>; a target must be unique: add more context around it`, `edits[a] and edits[b] overlap in <path>: ...`, `no change in <path>: ...`. Only the matched bytes are replaced; a BOM, CRLF endings and untouched bytes are kept, and newlines in a replacement take the file's line ending (CRLF when most lines use it). Success: `edited <path>: replaced N block(s)` followed by a unified diff (3 context lines). `edit_file` does not create files.
 - `write_file {path, content}` creates a file, or replaces an existing one only when this run has seen its current content: the run records the sha256 of each file it reads (`read_file`) or writes, and before overwriting loom re-reads the file under its lock and compares. Refusals: `<path> exists and was not read in this run: read it first, or change it with edit_file`, `<path> changed since you read it (another process wrote it): read it again before overwriting, or use edit_file`. Success: `wrote N bytes to <path> (created|replaced)`. The record lives for one process (a `resume` starts empty).
+
+### Read tool (`read_file`)
+
+Line count counts text lines (`wc -l` counts newline characters and is one less when a file has no trailing newline); a final `\n` terminates the last line and does not add a phantom empty line, an empty file has 0 lines, and CRLF `\r` is stripped in displayed entries. Numbered lines use `N: <text>`, followed by one `[loom: ...]` footer line:
+
+- Empty file: `[loom: empty file, 0 lines]`
+- `start_line` past end: `[loom: start_line K is past the end; file has N lines]`
+- More lines remain: `[loom: lines A-B of N; continue with start_line=B+1]`
+- End reached with trailing newline: `[loom: lines A-B of N; file ends with a newline]`
+- End reached without trailing newline: `[loom: lines A-B of N; no newline at end of file]`
+- CRLF files append `; CRLF line endings` inside the closing bracket (e.g. `[loom: lines 1-3 of 3; file ends with a newline; CRLF line endings]`).
 
 
 ## 2. `loom capabilities --json`
@@ -87,6 +98,11 @@ when `--json`). Exit code of the process equals `exit_code`.
 | `user_turn` | int | 1-based user-turn index of this call within its context (1 for a fresh run). Additive. |
 | `cumulative_usage` | object | Same shape as `usage`: prior user turns from `--context-in` plus this call. `usage` is THIS call only; budgets (`--max-total-tokens`, deadline, tool calls) apply per call. Additive. |
 | `context_path` | string, optional | The `--context-out` file, when one was written (not set for `-`). |
+| `partial_output` | string, optional | On `max_turns_exhausted`: the last non-empty assistant text of the run (empty if none). Additive. |
+| `partial_output_turn` | int, optional | On `max_turns_exhausted`: 1-based turn index from which `partial_output` came (0 if none). Additive. |
+| `last_error` | string, optional | On `max_turns_exhausted`: the last tool error observed (empty if none). Additive. |
+| `turns_used` | int, optional | On `max_turns_exhausted`: turns executed before hitting the cap. Additive. |
+| `max_turns` | int, optional | On `max_turns_exhausted`: the configured `--max-turns` cap. Additive. |
 | `files_changed` | object | `added`, `modified`, `deleted` (sorted, workspace-relative, slash paths; always arrays, empty when nothing changed) and `truncated` (bool). Additive; `schema_version` stays 1. See below. |
 
 `files_changed`: computed by snapshotting path+size+mtime+mode of regular files and symlinks in the workspace at first start and at the end (`.git` skipped; symlinks are recorded themselves, never followed). A size/mtime/mode change = `modified`. Total entries across the three lists are capped at 1000, and the snapshot walk at 20000 files; `truncated` is true when either cap hit. The baseline is stored in the checkpoint (`<trace>.ckpt`, `checkpoint.baseline`), so `loom resume` reports changes since the original start. Old checkpoints without a baseline still resume; their baseline is a snapshot taken at resume time (earlier changes are not reported). Loom's own files are excluded when they resolve inside the workspace: the `--trace` file, `<trace>.ckpt`, `<trace>.lock`, and checkpoint temp files (`.ckpt-*`) in the trace directory.
@@ -106,15 +122,17 @@ One JSON object per line, file mode 0600, append-only. `pkg/trace/trace.go` (`Em
 
 | `t` | Keys besides `t` and `schema_version` |
 |---|---|
-| `run_start` | `run_id`, `task_id`, `agent`, `daemon`, `frozen_prefix_hash`, `cloud_eligible` |
-| `turn_start` | `turn`, `prompt_tokens`, `compacted_this_turn`, `frozen_prefix_hash`, `rendered_prefix_hash` |
+| `run_start` | `run_id`, `task_id`, `agent`, `daemon`, `frozen_prefix_hash`, `cloud_eligible`, `budgets` (`{context_window, max_output_tokens, reserve_tokens, compaction_at, keep_recent, source}`) |
+| `turn_start` | `turn`, `prompt_tokens`, `context_tokens_used_for_decision`, `compacted_this_turn`, `frozen_prefix_hash`, `rendered_prefix_hash` |
+| `compaction` | `reason` (`"threshold"` \| `"overflow"`), `tokens_before`, `tokens_after`, `folded` |
 | `stop` | exactly one per model turn: `turn` (1-based), `reason` (normalized, see below), `raw_reason`, `provider`, `prompt_eval_count`, `prompt_tokens`, `output_tokens`, `total_tokens` (this turn), `cumulative` (`prompt_tokens`, `output_tokens`, `total_tokens` after this turn), optional `cache_creation_tokens`, `cache_read_tokens` (this turn, only when >0) |
 | `tool_call` | `name`, `kind`, `args_hash`; `run_command`, `job_start` and `run_readonly` additionally `argv` (array of strings, redacted: secret-named `KEY=value` and `--token`/`--password`/`--api-key`-style flag values (`--f x` or `--f=x`) become `***`, `Bearer <tok>` becomes `Bearer ***`; capped at 64 elements, 256 bytes each, ~4 KiB total, a final `...[truncated]` element marks a cut; `args_hash` is still over the unredacted args) |
-| `tool_result` | `name`, `status` + `consecutive` (tool unavailable) or `bytes_raw`, `bytes_passed`, `truncated`; `run_command` and `run_readonly` additionally `exit_code` (int; `-1` = killed by signal/timeout or not started), `timed_out` (bool) |
-| `policy_violation_recovered` | `kind` (`allowlist` \| `eval_flag` \| `path_not_allowed` \| `tool_not_available`), `tool` (`run_command`, `job_start` or `run_readonly` for `allowlist`/`eval_flag`; the refused tool for the other kinds). Non-allowlisted argv0, shell wrapper or interpreter eval flag: returned to the model as a tool error and counted toward the tool-error strike limit (`tool_error_strikes`). Path escape, symlink write and PHI cloud refusal stay fatal (`policy_violation`, exit 2). |
+| `tool_result` | `name`, `is_error` (bool), `consecutive_errors` (int), plus `status` + `consecutive` (tool unavailable) or `bytes_raw`, `bytes_passed`, `truncated`; `run_command` and `run_readonly` additionally `exit_code` (int; `-1` = killed by signal/timeout or not started), `timed_out` (bool) |
+| `policy_violation_recovered` | `kind` (`allowlist` \| `eval_flag` \| `path_not_allowed` \| `path_escape` \| `tool_not_available`), `tool` (`run_command`, `job_start` or `run_readonly` for `allowlist`/`eval_flag`; the refused tool for the other kinds). Non-allowlisted argv0, shell wrapper or interpreter eval flag: returned to the model as a tool error (counted toward `--max-consecutive-tool-errors` when set). A file-tool path outside the workspace or a write through a symlink (`path_escape`) is returned to the model as a tool error and traced, and the run continues: the OS sandbox around loom is the hard boundary and the host records the attempt from the trace. In PHI mode a path escape stays fatal (`policy_violation`, exit 2), as do PHI cloud refusals and deny-pattern matches. |
 | `escalation_required` | `reason`, `attempts`, `cloud_eligible` |
 | `checkpoint` | `turn`, `run_id` |
-| `done` | `status`, `exit_code`, `turns`, `wall_ms`, `run_id`, `usage`, optional `reason`, `error` |
+| `turn_notice` | `turn`, `remaining`, `kind` (`"warn"` \| `"final"`). Emitted when `--turn-warning W` (default 5; `0` disables warn only) or final turn is reached unless `--no-turn-notices` is set. When `max_turns < W`, only the final-turn notice fires. |
+| `done` | `status`, `exit_code`, `turns`, `wall_ms`, `run_id`, `usage`, `tool_errors_total`, optional `reason`, `error`; on `max_turns_exhausted`, also `turns_used`, `max_turns`, `partial_output_bytes`, `last_tool_ok` |
 
 Normalized stop `reason` set (`pkg/providers/providers.go:RawStopKind`; tool calls present always yield `tool_use`):
 
@@ -254,7 +272,11 @@ Trace: no new event types. `job_start` emits `tool_call` with redacted `argv` li
 - `--max-cmd-timeout S` (`run`, prompt mode, `resume`): upper clamp for `run_command` `timeout_s` (default 300). Accepts integer seconds or a duration (`10m`). Precedence flag > `constraints.max_cmd_timeout_sec` > env `LOOM_MAX_CMD_TIMEOUT` > 300. `make build` stamps `main.version`/`main.commit` from `git describe`/`git rev-parse` via ldflags (`loom --version`).
 - `--max-tool-result-bytes N` (`run`, prompt mode, `resume`) / `constraints.max_tool_result_bytes`: cap on each tool result fed back to the model (default 16384, clamped to 256..262144). An oversized result keeps about a third from the head and two thirds from the tail with `[loom:truncated N bytes in middle]` between; the trace `tool_result` event reports `bytes_raw`, `bytes_passed`, `truncated`. Every result is re-sent on every later turn, so a lower cap cuts prompt tokens roughly by turns x cap.
 - `--keep-tool-results K` (`run`, prompt mode, `resume`) / `constraints.keep_tool_results`: keep only the last K tool results verbatim in the running context; older ones become `[loom:elided bytes=N lines=M]` plus their first three non-empty lines (at most 400 bytes). Tool-call pairing is unchanged. Default 0 = keep all (the token-threshold folding of Invariant I3 still applies). Each pass that elides something emits a `tool_results_elided` trace event (`turn`, `count`, `keep`).
-- `--max-output-tokens N` (`run`, prompt mode, `resume`): precedence flag > `constraints.max_output_tokens` > env `LOOM_MAX_OUTPUT_TOKENS` > default 8192 (was 2048). On a `max_tokens` stop, status/exit are unchanged and `output` ends with a hint naming `--max-output-tokens` / `LOOM_MAX_OUTPUT_TOKENS`. No automatic retry.
+- `--max-output-tokens N` (`run`, prompt mode, `resume`, `serve`): precedence flag > `constraints.max_output_tokens` > `--model-config` entry > env `LOOM_MAX_OUTPUT_TOKENS` > default 8192 (was 2048). On a `max_tokens` stop, status/exit are unchanged and `output` ends with a hint naming `--max-output-tokens` / `LOOM_MAX_OUTPUT_TOKENS`. No automatic retry.
+- `--max-consecutive-tool-errors N` (`run`, prompt mode, `resume`, `serve`) / `constraints.max_consecutive_tool_errors`: end with `tool_error_strikes` (exit 1) after N consecutive tool errors, with an in-band warning at N-1. Default 0 = unlimited.
+- `--context-pack F` (prompt mode; `-` = stdin): inject a text context-pack (e.g. from `ikb search ... --format context-pack`) into the cached prompt prefix. It is not part of the saved `loom.context.v1`.
+- Provider `google-agent-platform-openai`: Agent Platform's OpenAI-compatible endpoint (project/location as for `google-agent-platform`, key in `x-goog-api-key`). `LOOM_EXTRA_BODY` (JSON object merged into OpenAI-compatible chat requests) and `LOOM_GENERATION_CONFIG` (merged into Gemini `generationConfig`) pass model-card sampling and thinking settings.
+- `--model-config PATH` (`LOOM_MODEL_CONFIG`), `--reserve-tokens N`, `--max-context-tokens N` (`LOOM_MAX_CONTEXT_TOKENS`): per-model budget JSON (`{"models":[{"provider":...,"model":...,"context_window":...,"max_output_tokens":...,"reserve_tokens":...,"keep_recent_tokens":...}]}`; zero fields are ignored). Compaction triggers when `max(len/4_estimate, last_provider_prompt_tokens + appended_estimate) > compaction_at` (where `compaction_at` precedence is flag > spec > `context_window - reserve_tokens` > `LOOM_MAX_CONTEXT_TOKENS` > 28000). Validation exits 2 if `reserve_tokens < max_output_tokens` or `context_window - reserve_tokens <= 0`. On a provider context-overflow error, loom compacts once (`reason: "overflow"`) and retries once; a second overflow escalates `context_over_budget` (exit 3). See `examples/models.example.json`.
 - `loom run --allow-cmd "<prefix>"` (repeatable) is a UNION with `constraints.allow_commands`; the union is then intersected with the global/agent layers (`LOOM_GLOBAL_ALLOW_COMMANDS`, `LOOM_AGENT_ALLOW_COMMANDS`) as in prompt mode. Without the flag, behavior is unchanged.
 
 ## Capability restriction (additive)
@@ -283,8 +305,7 @@ Restrict what the model can do at exposure time; prompts are not the protection.
 - Refusals of kind `tool_not_available`, `allowlist` (exposed `run_command` with a non-allowlisted argv) and
   `path_not_allowed` are counted per tool name and never reset by other tools' successes. When
   `max_disallowed_tool_requests` is N and one tool's count exceeds N, the run ends: `status` `constraint_failure`,
-  exit 1, `done.reason` `constraint_failure`. Unset keeps the previous behaviour (these refusals still count toward
-  the consecutive tool-error strike limit, `tool_error_strikes`). `eval_flag` rejections are not counted.
+  exit 1, `done.reason` `constraint_failure`. Unset keeps the previous behaviour (these refusals still count as tool errors toward `--max-consecutive-tool-errors` when set). `eval_flag` rejections are not counted toward `max_disallowed_tool_requests` (they still count as tool errors).
 - **Not a sandbox for `run_command`.** The read/write globs confine loom's file tools only. A child started by
   `run_command` runs with the user's filesystem permissions and can read or write anything they can, inside or
   outside the globs and the workspace. Read-only inputs need filesystem-level enforcement (permissions, a separate

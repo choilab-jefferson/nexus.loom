@@ -11,7 +11,7 @@ import (
 
 // Edit and write semantics after earendil-works/pi (edit.ts / edit-diff.ts): several exact, unique, non-overlapping
 // blocks per call, all or nothing, a whitespace/typography-tolerant fallback, BOM and line endings kept, a diff back.
-// Plus (PI 2026-11-13) a stale-write guard pi does not have: an existing file is overwritten only when this run read
+// Plus a stale-write guard pi does not have: an existing file is overwritten only when this run read
 // it and nobody changed it since.
 
 func wsWith(t *testing.T, name, content string) (string, *policy.PolicyConfig) {

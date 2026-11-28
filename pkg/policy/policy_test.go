@@ -257,8 +257,8 @@ func TestViolationKinds(t *testing.T) {
 		}
 	}
 	_, err := ResolveScopedPath(t.TempDir(), "../escape", false, cfg)
-	if k, ok := ViolationKindOf(err); !ok || k.Recoverable() {
-		t.Errorf("path escape must stay fatal, got %v %v", k, ok)
+	if k, ok := ViolationKindOf(err); !ok || k != KindPathEscape || !k.Recoverable() {
+		t.Errorf("path escape is recoverable outside PHI mode, got %v %v", k, ok)
 	}
 }
 

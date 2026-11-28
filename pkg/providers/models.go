@@ -113,7 +113,7 @@ func ListModelsAt(ctx context.Context, kind, baseURL, apiKey string) ([]string, 
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := (&http.Client{Timeout: httpTimeout()}).Do(req)
+	resp, err := newHTTPClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%s", RedactSecret(err.Error(), apiKey))
 	}

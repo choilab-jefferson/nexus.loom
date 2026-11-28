@@ -48,9 +48,11 @@ func run(t *testing.T, stdin string, args ...string) (int, string, string) {
 type fakeProvider struct {
 	name string
 	seen [][]compact.Message
+	pre  []compact.PrefixHeader
 }
 
-func (f *fakeProvider) Chat(_ context.Context, _ compact.PrefixHeader, msgs []compact.Message, _ int) (providers.Response, error) {
+func (f *fakeProvider) Chat(_ context.Context, pre compact.PrefixHeader, msgs []compact.Message, _ int) (providers.Response, error) {
+	f.pre = append(f.pre, pre)
 	f.seen = append(f.seen, append([]compact.Message(nil), msgs...))
 	base := providers.Response{RawStopReason: "stop", PromptTokens: 10, OutputTokens: 5, Provider: f.name}
 	tc := func(id, name string, args map[string]any) providers.Response {
@@ -344,5 +346,40 @@ func TestCapabilitiesAdvertisesContextContinuation(t *testing.T) {
 	cc, ok := m["context_continuation"].(map[string]any)
 	if !ok || cc["schema"] != "loom.context.v1" {
 		t.Fatalf("%v", m)
+	}
+}
+
+func TestContextPackInjected(t *testing.T) {
+	fakes := useFakes(t)
+	ws := t.TempDir()
+	pack := "<context-pack q=\"x\">pack-body-91</context-pack>"
+	pp := filepath.Join(t.TempDir(), "p.txt")
+	os.WriteFile(pp, []byte(pack), 0o600)
+	for _, in := range []struct{ stdin, arg string }{{"", pp}, {pack, "-"}} {
+		fakes = useFakes(t)
+		rc, out, e := run(t, in.stdin, "-p", "hello", "--provider", "mock", "--workspace", ws, "--context-pack", in.arg)
+		if rc != 0 {
+			t.Fatalf("%d %s %s", rc, out, e)
+		}
+		pre := fakes["mock"].pre[0]
+		if !strings.Contains(pre.RepoSummary, "pack-body-91") {
+			t.Fatalf("pack missing from prefix: %q", pre.RepoSummary)
+		}
+		if strings.Contains(fakes["mock"].seen[0][0].Content, "pack-body-91") {
+			t.Fatal("pack must be in the prefix, not the user message")
+		}
+	}
+}
+
+func TestContextPackErrors(t *testing.T) {
+	ws := t.TempDir()
+	for _, args := range [][]string{
+		{"--context-pack", filepath.Join(ws, "missing")},
+		{"--context-pack", "-", "--context-in", "-"},
+	} {
+		a := append([]string{"-p", "x", "--provider", "mock", "--workspace", ws}, args...)
+		if rc, _, _ := run(t, "", a...); rc != policy.ExitHarnessErr {
+			t.Errorf("%v rc=%d", args, rc)
+		}
 	}
 }

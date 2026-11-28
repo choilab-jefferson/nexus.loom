@@ -45,12 +45,19 @@ func (a *AllowCommandList) UnmarshalJSON(data []byte) error {
 
 // TaskConstraints mirrors `constraints` in task.json (§5.2).
 type TaskConstraints struct {
+	// MaxTurns is the per-run turn cap (default 8).
 	MaxTurns   int `json:"max_turns"`
 	DeadlineMs int `json:"deadline_ms"`
+	// TurnWarning emits a notice W turns before MaxTurns (nil = DefaultTurnWarning (5); 0 = off).
+	TurnWarning *int `json:"turn_warning,omitempty"`
+	// NoTurnNotices disables both the warn-window notice and the final-turn notice.
+	NoTurnNotices bool `json:"no_turn_notices,omitempty"`
 	// MaxTotalTokens caps cumulative prompt+completion tokens (0 = unlimited).
 	MaxTotalTokens int `json:"max_total_tokens,omitempty"`
 	// MaxOutputTokens caps tokens per model response (0 = LOOM_MAX_OUTPUT_TOKENS or providers.DefaultMaxOutputTokens).
 	MaxOutputTokens int `json:"max_output_tokens,omitempty"`
+	// ReserveTokens reserves headroom for output and tool-result growth.
+	ReserveTokens int `json:"reserve_tokens,omitempty"`
 	// MaxToolCallsPerTurn rejects a model turn returning more tool calls (0 = unlimited).
 	MaxToolCallsPerTurn int              `json:"max_tool_calls_per_turn,omitempty"`
 	AllowCommands       AllowCommandList `json:"allow_commands"`
@@ -84,6 +91,9 @@ type TaskConstraints struct {
 	// has been refused more than this many times (not exposed, allowlist rejection, path_not_allowed).
 	// nil = no limit; there is no default.
 	MaxDisallowedToolRequests *int `json:"max_disallowed_tool_requests,omitempty"`
+	// MaxConsecutiveToolErrors ends the run with status tool_error_strikes when consecutive
+	// tool errors reach N (nil or 0 = unlimited, the default).
+	MaxConsecutiveToolErrors *int `json:"max_consecutive_tool_errors,omitempty"`
 	// ReadGlobs / WriteGlobs confine the file tools (empty = "**"). A miss is the recoverable
 	// path_not_allowed observation. They do NOT confine run_command children.
 	ReadGlobs  []string `json:"read_globs,omitempty"`
@@ -103,12 +113,16 @@ type TaskSpec struct {
 	TierHint         string          `json:"tier_hint"`
 	CloudEligible    bool            `json:"cloud_eligible"`
 	MaxContextTokens int             `json:"max_context_tokens"`
+	ReserveTokens    int             `json:"reserve_tokens,omitempty"`
 	SystemPrompt     string          `json:"system_prompt,omitempty"`
 	RepoSummary      string          `json:"repo_summary,omitempty"`
 	// ContextIn / ContextOut are the conversation context paths ("-" = stdin / stdout);
 	// the --context-in / --context-out flags override them (docs/contract.md).
 	ContextIn  string `json:"context_in,omitempty"`
 	ContextOut string `json:"context_out,omitempty"`
+	// ContextPack is a text file (IKB context-pack; "-" = stdin) appended to the frozen
+	// prefix (RepoSummary) so it sits on the cache breakpoint; --context-pack overrides.
+	ContextPack string `json:"context_pack,omitempty"`
 }
 
 // LoadTaskFile parses a task.json file while ignoring unknown fields (§5.3).
@@ -173,6 +187,12 @@ type TaskResult struct {
 	CumulativeUsage Usage `json:"cumulative_usage"`
 	// ContextPath is set by the CLI when --context-out names a file.
 	ContextPath string `json:"context_path,omitempty"`
+	// PartialOutput, PartialOutputTurn, LastError, TurnsUsed, and MaxTurns are populated on max_turns_exhausted.
+	PartialOutput     string `json:"partial_output,omitempty"`
+	PartialOutputTurn int    `json:"partial_output_turn,omitempty"`
+	LastError         string `json:"last_error,omitempty"`
+	TurnsUsed         int    `json:"turns_used,omitempty"`
+	MaxTurns          int    `json:"max_turns,omitempty"`
 	// Msgs is the final history of this invocation (not serialized; feeds BuildContext).
 	Msgs []compact.Message `json:"-"`
 }
@@ -200,6 +220,8 @@ type Checkpoint struct {
 	// JobIDs lists background jobs (.loom/jobs/<id>.json) started in this logical run, so a
 	// resumed run can job_status/job_wait/job_kill them.
 	JobIDs []string `json:"job_ids,omitempty"`
+	// ToolErrorsTotal carries cumulative tool errors across resume.
+	ToolErrorsTotal int `json:"tool_errors_total,omitempty"`
 }
 
 // RunOptions carries optional resume/checkpoint hooks.
@@ -215,6 +237,11 @@ type RunOptions struct {
 	// not available (a resumed run whose checkpoint already holds the messages).
 	PriorUsage    Usage
 	PriorUserTurn int
+	// ModelConfigPath, ProviderName, ModelName, and BudgetOverrides drive per-model budget resolution.
+	ModelConfigPath string
+	ProviderName    string
+	ModelName       string
+	BudgetOverrides BudgetOverrides
 }
 
 // runState is mutated by runTask so the RunTaskWithOptions wrapper can emit
@@ -225,8 +252,10 @@ type runState struct {
 	reason string
 	opts   RunOptions
 	// baseline is the workspace snapshot from the first start of the logical run.
-	baseline *Snapshot
-	msgs     []compact.Message
+	baseline        *Snapshot
+	msgs            []compact.Message
+	lastToolOK      bool
+	toolErrorsTotal int
 }
 
 // jobIDs merges job IDs from the resumed checkpoint with those started by this process.
@@ -252,9 +281,13 @@ func newRunID() string {
 	return hex.EncodeToString(b)
 }
 
-// MaxToolStrikes is the number of consecutive model-caused tool errors that
-// ends the run with ExitTaskFail. Any successful tool call resets the count.
-const MaxToolStrikes = 3
+// MaxToolStrikes is the default consecutive tool error limit (0 = unlimited).
+// Set constraints.max_consecutive_tool_errors / --max-consecutive-tool-errors N to enable a cap.
+const MaxToolStrikes = 0
+
+// DefaultTurnWarning is the default number of remaining turns at which a turn-cap
+// warning notice is appended to the conversation context.
+const DefaultTurnWarning = 5
 
 const defaultSystemPrompt = `You are Loom, the Nexus bounded single-agent leaf execution harness.
 Operate strictly within the workspace policy. Use built-in tools to inspect, edit, and verify code.
@@ -346,19 +379,26 @@ func RunTaskWithOptions(ctx context.Context, spec TaskSpec, pol *policy.PolicyCo
 		res.FilesChanged = DiffSnapshots(st.baseline, TakeSnapshot(pol.Workspace, exclude))
 	}
 	done := map[string]any{
-		"t":         "done",
-		"status":    res.Status,
-		"exit_code": res.ExitCode,
-		"turns":     res.Turns,
-		"wall_ms":   time.Since(startWall).Milliseconds(),
-		"run_id":    st.runID,
-		"usage":     st.usage,
+		"t":                 "done",
+		"status":            res.Status,
+		"exit_code":         res.ExitCode,
+		"turns":             res.Turns,
+		"wall_ms":           time.Since(startWall).Milliseconds(),
+		"run_id":            st.runID,
+		"usage":             st.usage,
+		"tool_errors_total": st.toolErrorsTotal,
 	}
 	if st.reason != "" {
 		done["reason"] = st.reason
 	}
 	if res.ExitCode != policy.ExitOK && res.Output != "" {
 		done["error"] = res.Output
+	}
+	if res.Status == "max_turns_exhausted" {
+		done["turns_used"] = res.TurnsUsed
+		done["max_turns"] = res.MaxTurns
+		done["partial_output_bytes"] = len(res.PartialOutput)
+		done["last_tool_ok"] = st.lastToolOK
 	}
 	_ = traceWriter.Emit(done)
 	return res
@@ -408,10 +448,15 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 	if maxTurns <= 0 {
 		maxTurns = 8
 	}
-	maxContextTokens := spec.MaxContextTokens
-	if maxContextTokens <= 0 {
-		maxContextTokens = 28000
+	budgets, bErr := ResolveBudgets(spec, st.opts, prov)
+	if bErr != nil {
+		return TaskResult{
+			ExitCode: policy.ExitHarnessErr,
+			Status:   "harness_error",
+			Output:   bErr.Error(),
+		}
 	}
+	maxContextTokens := budgets.CompactionAt
 	if spec.Constraints.DeadlineMs > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(spec.Constraints.DeadlineMs)*time.Millisecond)
@@ -451,6 +496,7 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 		"daemon":             "inproc",
 		"frozen_prefix_hash": frozenHash[:16],
 		"cloud_eligible":     spec.CloudEligible,
+		"budgets":            budgets.TraceMap(),
 	})
 
 	for _, name := range spec.Constraints.PassEnv {
@@ -470,18 +516,41 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 	compactions := 0
 	unknownStopRetries := 0
 	var lastError string
+	var lastAssistantText string
+	lastAssistantTurn := 0
 	disabledTools := make(map[string]int)
 	toolStrikes := 0
+	lastFailKey := ""
+	repeatFailCount := 0
 
 	startTurn := 1
 	if cp := st.opts.Resume; cp != nil {
 		msgs = cp.Msgs
 		compactions = cp.Compactions
 		startTurn = cp.Turn + 1
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role == "assistant" && strings.TrimSpace(msgs[i].Content) != "" {
+				lastAssistantText = msgs[i].Content
+				break
+			}
+		}
+		st.toolErrorsTotal = cp.ToolErrorsTotal
 	}
+	maxToolErrors := MaxToolStrikes
+	if spec.Constraints.MaxConsecutiveToolErrors != nil {
+		maxToolErrors = *spec.Constraints.MaxConsecutiveToolErrors
+	}
+	warnWindow := DefaultTurnWarning
+	if spec.Constraints.TurnWarning != nil {
+		warnWindow = *spec.Constraints.TurnWarning
+	}
+	warnNoticeSent := false
+	finalNoticeSent := false
 	maxTotal := spec.Constraints.MaxTotalTokens
-	maxOutput := resolveMaxOutputTokens(spec.Constraints.MaxOutputTokens)
+	maxOutput := budgets.MaxOutputTokens
 	maxToolCalls := spec.Constraints.MaxToolCallsPerTurn
+	lastProviderPromptTokens := 0
+	lastProviderMsgLen := 0
 
 	for turn := startTurn; turn <= maxTurns; turn++ {
 		if ctx.Err() != nil {
@@ -499,19 +568,70 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 			}
 		}
 
+		if !spec.Constraints.NoTurnNotices {
+			remaining := maxTurns - turn + 1
+			if remaining == 1 && !finalNoticeSent {
+				finalNoticeSent = true
+				notice := "[loom: final turn. Tool calls made now run, but you will not see their results. Reply with your final answer and what is left undone.]"
+				msgs = appendPlain(msgs, compact.Message{Role: "user", Content: notice})
+				_ = traceWriter.Emit(map[string]any{
+					"t":         "turn_notice",
+					"turn":      turn,
+					"remaining": 1,
+					"kind":      "final",
+				})
+			} else if warnWindow > 1 && remaining == warnWindow && !warnNoticeSent {
+				warnNoticeSent = true
+				notice := fmt.Sprintf("[loom: %d turns remain of %d. Finish the required steps; put your final answer in the last turn.]", remaining, maxTurns)
+				msgs = appendPlain(msgs, compact.Message{Role: "user", Content: notice})
+				_ = traceWriter.Emit(map[string]any{
+					"t":         "turn_notice",
+					"turn":      turn,
+					"remaining": remaining,
+					"kind":      "warn",
+				})
+			}
+		}
+
 		if k := spec.Constraints.KeepToolResults; k > 0 {
 			var elided int
 			msgs, elided = compact.ElideOldToolResults(msgs, k)
 			if elided > 0 {
+				lastProviderPromptTokens = 0
 				_ = traceWriter.Emit(map[string]any{"t": "tool_results_elided", "turn": turn, "count": elided, "keep": k})
+			}
+		}
+
+		// C6: context_tokens = max(len/4 estimate, last provider prompt_tokens + appended messages).
+		contextTokens := compact.EstimateTotalTokens(prefix, msgs)
+		if lastProviderPromptTokens > 0 && lastProviderMsgLen <= len(msgs) {
+			appended := 0
+			for _, m := range msgs[lastProviderMsgLen:] {
+				appended += compact.EstimateMessageTokens(m)
+			}
+			if provEst := lastProviderPromptTokens + appended; provEst > contextTokens {
+				contextTokens = provEst
 			}
 		}
 
 		// Invariant I3: Pre-send token compaction preserving prefix and initial user prompt
 		var cStats compact.CompactionStats
-		msgs, cStats = compact.CompactMessages(prefix, msgs, maxContextTokens, 4)
+		msgs, cStats = compact.CompactMessagesWithOptions(prefix, msgs, compact.CompactionOptions{
+			MaxContextTokens: maxContextTokens,
+			KeepRecentMsgs:   4,
+			KeepRecentTokens: budgets.KeepRecentTokens,
+			CurrentTokens:    contextTokens,
+		})
 		if cStats.Compacted {
 			compactions += cStats.FoldedCount
+			lastProviderPromptTokens = 0
+			_ = traceWriter.Emit(map[string]any{
+				"t":             "compaction",
+				"reason":        "threshold",
+				"tokens_before": cStats.TokensBefore,
+				"tokens_after":  cStats.TokensAfter,
+				"folded":        cStats.FoldedCount,
+			})
 		}
 
 		// Invariant I3: still over budget after folding => escalate, never send oversized context.
@@ -543,17 +663,70 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 		}
 
 		_ = traceWriter.Emit(map[string]any{
-			"t":                    "turn_start",
-			"turn":                 turn,
-			"prompt_tokens":        cStats.TokensAfter,
-			"compacted_this_turn":  cStats.FoldedCount,
-			"frozen_prefix_hash":   frozenHash[:16],
-			"rendered_prefix_hash": currentHash[:16],
+			"t":                                "turn_start",
+			"turn":                             turn,
+			"prompt_tokens":                    cStats.TokensAfter,
+			"context_tokens_used_for_decision": contextTokens,
+			"compacted_this_turn":              cStats.FoldedCount,
+			"frozen_prefix_hash":               frozenHash[:16],
+			"rendered_prefix_hash":             currentHash[:16],
 		})
 
 		resp, err := prov.Chat(ctx, prefix, msgs, maxOutput)
 		if err != nil && ctx.Err() != nil {
 			return ctxResult(ctx, st, turn, frozenHash, compactions)
+		}
+		// C7: on context overflow, compact once and retry once.
+		if err != nil && providers.IsContextOverflow(err) {
+			var oStats compact.CompactionStats
+			msgs, oStats = compact.CompactMessagesWithOptions(prefix, msgs, compact.CompactionOptions{
+				MaxContextTokens: maxContextTokens,
+				KeepRecentMsgs:   4,
+				KeepRecentTokens: budgets.KeepRecentTokens,
+				CurrentTokens:    contextTokens,
+				Force:            true,
+			})
+			if oStats.Compacted {
+				compactions += oStats.FoldedCount
+			}
+			lastProviderPromptTokens = 0
+			_ = traceWriter.Emit(map[string]any{
+				"t":             "compaction",
+				"reason":        "overflow",
+				"tokens_before": oStats.TokensBefore,
+				"tokens_after":  oStats.TokensAfter,
+				"folded":        oStats.FoldedCount,
+			})
+			resp, err = prov.Chat(ctx, prefix, msgs, maxOutput)
+			if err != nil && ctx.Err() != nil {
+				return ctxResult(ctx, st, turn, frozenHash, compactions)
+			}
+			if err != nil && providers.IsContextOverflow(err) {
+				reason := fmt.Sprintf("context_over_budget: provider rejected request after overflow compaction: %v", err)
+				esc := &EscalationPayload{
+					T:             "escalation_required",
+					Reason:        reason,
+					Attempts:      turn,
+					LastError:     lastError,
+					CloudEligible: spec.CloudEligible,
+					TaskSlice:     TaskSlice{SeedSymbols: spec.SeedSymbols, ContextFiles: spec.SeedFiles},
+				}
+				_ = traceWriter.Emit(map[string]any{
+					"t":              "escalation_required",
+					"reason":         reason,
+					"attempts":       turn,
+					"cloud_eligible": spec.CloudEligible,
+				})
+				return TaskResult{
+					ExitCode:    policy.ExitEscalate,
+					Status:      "escalation_required",
+					Output:      reason,
+					Turns:       turn,
+					PrefixHash:  frozenHash,
+					Compactions: compactions,
+					Escalation:  esc,
+				}
+			}
 		}
 		if err != nil {
 			if policy.IsViolation(err) {
@@ -607,6 +780,10 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 		st.usage.TotalTokens = st.usage.PromptTokens + st.usage.CompletionTokens
 		st.usage.CacheCreationTokens += resp.CacheCreationTokens
 		st.usage.CacheReadTokens += resp.CacheReadTokens
+		if resp.PromptTokens > 0 {
+			lastProviderPromptTokens = resp.PromptTokens
+			lastProviderMsgLen = len(msgs)
+		}
 
 		stopEv := map[string]any{
 			"t":                 "stop",
@@ -708,6 +885,10 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 			}
 		}
 
+		if strings.TrimSpace(resp.Content) != "" {
+			lastAssistantText = resp.Content
+			lastAssistantTurn = turn
+		}
 		msgs = append(msgs, compact.Message{
 			Role:      "assistant",
 			Content:   resp.Content,
@@ -729,11 +910,12 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 			if ctx.Err() != nil {
 				return ctxResult(ctx, st, turn, frozenHash, compactions)
 			}
+			argsHash := trace.HashArgs(tc.Arguments)
 			callEv := map[string]any{
 				"t":         "tool_call",
 				"name":      tc.Name,
 				"kind":      "builtin",
-				"args_hash": trace.HashArgs(tc.Arguments),
+				"args_hash": argsHash,
 			}
 			if tc.Name == "run_command" || tc.Name == "job_start" || tc.Name == "run_readonly" {
 				if argv, ok := trace.RedactArgv(tc.Arguments); ok {
@@ -744,12 +926,17 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 
 			// §6.1: If a tool failed with tool_unavailable >= 2 times consecutively, short-circuit
 			if disabledTools[tc.Name] >= 2 {
+				st.lastToolOK = false
+				toolStrikes++
+				st.toolErrorsTotal++
 				unavailMsg := fmt.Sprintf(`{"status":"tool_unavailable","tool":%q,"disabled":true}`, tc.Name)
 				_ = traceWriter.Emit(map[string]any{
-					"t":           "tool_result",
-					"name":        tc.Name,
-					"status":      "tool_unavailable",
-					"consecutive": disabledTools[tc.Name] + 1,
+					"t":                  "tool_result",
+					"name":               tc.Name,
+					"status":             "tool_unavailable",
+					"consecutive":        disabledTools[tc.Name] + 1,
+					"is_error":           true,
+					"consecutive_errors": toolStrikes,
 				})
 				msgs = append(msgs, compact.Message{
 					Role:       "tool",
@@ -813,22 +1000,43 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 				}
 			}
 
+			if res.IsError {
+				lastError = res.Output
+				toolStrikes++
+				st.toolErrorsTotal++
+				key := tc.Name + "\x00" + argsHash
+				if key == lastFailKey {
+					repeatFailCount++
+				} else {
+					lastFailKey = key
+					repeatFailCount = 1
+				}
+			} else {
+				toolStrikes = 0
+				lastFailKey = ""
+				repeatFailCount = 0
+			}
+
 			if strings.Contains(res.Output, `"status":"tool_unavailable"`) {
 				disabledTools[tc.Name]++
 				_ = traceWriter.Emit(map[string]any{
-					"t":           "tool_result",
-					"name":        tc.Name,
-					"status":      "tool_unavailable",
-					"consecutive": disabledTools[tc.Name],
+					"t":                  "tool_result",
+					"name":               tc.Name,
+					"status":             "tool_unavailable",
+					"consecutive":        disabledTools[tc.Name],
+					"is_error":           res.IsError,
+					"consecutive_errors": toolStrikes,
 				})
 			} else {
 				delete(disabledTools, tc.Name)
 				ev := map[string]any{
-					"t":            "tool_result",
-					"name":         tc.Name,
-					"bytes_raw":    res.BytesRaw,
-					"bytes_passed": res.BytesPassed,
-					"truncated":    res.Truncated,
+					"t":                  "tool_result",
+					"name":               tc.Name,
+					"bytes_raw":          res.BytesRaw,
+					"bytes_passed":       res.BytesPassed,
+					"truncated":          res.Truncated,
+					"is_error":           res.IsError,
+					"consecutive_errors": toolStrikes,
 				}
 				if res.ExitCode != nil {
 					ev["exit_code"] = *res.ExitCode
@@ -844,11 +1052,13 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 					"tool": tc.Name,
 				})
 			}
-			if res.IsError {
-				lastError = res.Output
-				toolStrikes++
-			} else {
-				toolStrikes = 0
+			st.lastToolOK = !res.IsError
+			toolContent := res.Output
+			if res.IsError && repeatFailCount >= 2 {
+				toolContent += fmt.Sprintf("\n[loom: this exact call failed %d times in a row; change the command or approach]", repeatFailCount)
+			}
+			if res.IsError && maxToolErrors > 1 && toolStrikes == maxToolErrors-1 {
+				toolContent += fmt.Sprintf("\n[loom: %d consecutive tool errors; the run ends at %d. A successful tool call resets the count.]", toolStrikes, maxToolErrors)
 			}
 
 			msgs = append(msgs, compact.Message{
@@ -856,7 +1066,7 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 				Name:       tc.Name,
 				ToolName:   tc.Name,
 				ToolCallID: tc.ID,
-				Content:    res.Output,
+				Content:    toolContent,
 			})
 			if countedRefusals[res.ViolationKind] {
 				disallowed[tc.Name]++
@@ -872,7 +1082,7 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 					}
 				}
 			}
-			if toolStrikes >= MaxToolStrikes {
+			if maxToolErrors > 0 && toolStrikes >= maxToolErrors {
 				return TaskResult{
 					ExitCode:    policy.ExitTaskFail,
 					Status:      "tool_error_strikes",
@@ -886,26 +1096,32 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 
 		if st.opts.OnCheckpoint != nil {
 			st.opts.OnCheckpoint(Checkpoint{
-				RunID:       st.runID,
-				Spec:        spec,
-				Turn:        turn,
-				Msgs:        append([]compact.Message(nil), msgs...),
-				Usage:       st.usage,
-				Compactions: compactions,
-				Baseline:    st.baseline,
-				JobIDs:      st.jobIDs(),
+				RunID:           st.runID,
+				Spec:            spec,
+				Turn:            turn,
+				Msgs:            append([]compact.Message(nil), msgs...),
+				Usage:           st.usage,
+				Compactions:     compactions,
+				Baseline:        st.baseline,
+				JobIDs:          st.jobIDs(),
+				ToolErrorsTotal: st.toolErrorsTotal,
 			})
 			_ = traceWriter.Emit(map[string]any{"t": "checkpoint", "turn": turn, "run_id": st.runID})
 		}
 	}
 
 	return TaskResult{
-		ExitCode:    policy.ExitTaskFail,
-		Status:      "max_turns_exhausted",
-		Output:      fmt.Sprintf("max turns (%d) exhausted; last_error=%s", maxTurns, lastError),
-		Turns:       maxTurns,
-		PrefixHash:  frozenHash,
-		Compactions: compactions,
+		ExitCode:          policy.ExitTaskFail,
+		Status:            "max_turns_exhausted",
+		Output:            fmt.Sprintf("max turns (%d) exhausted; last_error=%s", maxTurns, lastError),
+		Turns:             maxTurns,
+		PrefixHash:        frozenHash,
+		Compactions:       compactions,
+		PartialOutput:     lastAssistantText,
+		PartialOutputTurn: lastAssistantTurn,
+		LastError:         lastError,
+		TurnsUsed:         maxTurns,
+		MaxTurns:          maxTurns,
 	}
 }
 

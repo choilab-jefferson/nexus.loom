@@ -153,7 +153,7 @@ func TestWriteFileSymlinkEscapes(t *testing.T) {
 	if err := os.Symlink(target, filepath.Join(ws, "dangle")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Execute(ctx, "write_file", map[string]any{"path": "dangle", "content": "x"}, cfg); err == nil {
+	if res, err := Execute(ctx, "write_file", map[string]any{"path": "dangle", "content": "x"}, cfg); err == nil && !res.IsError {
 		t.Fatal("write through dangling symlink succeeded")
 	}
 	if _, err := os.Lstat(target); err == nil {
@@ -163,7 +163,7 @@ func TestWriteFileSymlinkEscapes(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(ws, "outdir")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Execute(ctx, "write_file", map[string]any{"path": "outdir/pwned2.txt", "content": "x"}, cfg); err == nil {
+	if res, err := Execute(ctx, "write_file", map[string]any{"path": "outdir/pwned2.txt", "content": "x"}, cfg); err == nil && !res.IsError {
 		t.Fatal("write through symlinked parent succeeded")
 	}
 	if _, err := os.Lstat(filepath.Join(outside, "pwned2.txt")); err == nil {
@@ -176,7 +176,7 @@ func TestWriteFileSymlinkEscapes(t *testing.T) {
 	if err := os.Symlink("real.txt", filepath.Join(ws, "inlink")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Execute(ctx, "write_file", map[string]any{"path": "inlink", "content": "b"}, cfg); err == nil {
+	if res, err := Execute(ctx, "write_file", map[string]any{"path": "inlink", "content": "b"}, cfg); err == nil && !res.IsError {
 		t.Fatal("write through in-workspace symlink succeeded")
 	}
 	if _, err := Execute(ctx, "read_file", map[string]any{"path": "inlink"}, cfg); err != nil {
@@ -409,5 +409,133 @@ func TestExecuteHonoursConfiguredResultCap(t *testing.T) {
 	}
 	if !res.Truncated || res.BytesPassed > 1024 || !strings.Contains(res.Output, "[loom:truncated ") || len(res.Output) > 1100 {
 		t.Fatalf("cap not applied: truncated=%v passed=%d len=%d", res.Truncated, res.BytesPassed, len(res.Output))
+	}
+}
+
+func TestReadFileLineCountAndFooter(t *testing.T) {
+	ws := t.TempDir()
+	cfg := policy.DefaultPolicyConfig(ws)
+	ctx := context.Background()
+
+	writeRaw := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(ws, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Newline-terminated 3-line file: no phantom line 4.
+	writeRaw("nl.txt", "alpha\nbeta\ngamma\n")
+	res, err := Execute(ctx, "read_file", map[string]any{"path": "nl.txt"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantNL := "1: alpha\n2: beta\n3: gamma\n[loom: lines 1-3 of 3; file ends with a newline]"
+	if res.Output != wantNL {
+		t.Fatalf("nl.txt got:\n%q\nwant:\n%q", res.Output, wantNL)
+	}
+
+	// 2. No trailing newline: 3 lines, no-newline footer.
+	writeRaw("nonl.txt", "alpha\nbeta\ngamma")
+	res, err = Execute(ctx, "read_file", map[string]any{"path": "nonl.txt"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantNoNL := "1: alpha\n2: beta\n3: gamma\n[loom: lines 1-3 of 3; no newline at end of file]"
+	if res.Output != wantNoNL {
+		t.Fatalf("nonl.txt got:\n%q\nwant:\n%q", res.Output, wantNoNL)
+	}
+
+	// 3a. Empty file: 0 lines.
+	writeRaw("empty.txt", "")
+	res, err = Execute(ctx, "read_file", map[string]any{"path": "empty.txt"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Output != "[loom: empty file, 0 lines]" {
+		t.Fatalf("empty.txt got %q", res.Output)
+	}
+
+	// 3b. Single newline: 1 empty line.
+	writeRaw("one_nl.txt", "\n")
+	res, err = Execute(ctx, "read_file", map[string]any{"path": "one_nl.txt"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOne := "1: \n[loom: lines 1-1 of 1; file ends with a newline]"
+	if res.Output != wantOne {
+		t.Fatalf("one_nl.txt got %q, want %q", res.Output, wantOne)
+	}
+
+	// 4. 1200-line file with default 400-line cap and pagination.
+	var big strings.Builder
+	for i := 1; i <= 1200; i++ {
+		fmt.Fprintf(&big, "line-%d\n", i)
+	}
+	writeRaw("big1200.txt", big.String())
+	res, err = Execute(ctx, "read_file", map[string]any{"path": "big1200.txt"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(res.Output, "1: line-1\n") || !strings.HasSuffix(res.Output, "400: line-400\n[loom: lines 1-400 of 1200; continue with start_line=401]") {
+		t.Fatalf("big1200 page 1 unexpected:\n%s", res.Output)
+	}
+	res, err = Execute(ctx, "read_file", map[string]any{"path": "big1200.txt", "start_line": 401}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(res.Output, "401: line-401\n") || !strings.HasSuffix(res.Output, "800: line-800\n[loom: lines 401-800 of 1200; continue with start_line=801]") {
+		t.Fatalf("big1200 page 2 unexpected:\n%s", res.Output)
+	}
+	res, err = Execute(ctx, "read_file", map[string]any{"path": "big1200.txt", "start_line": 801}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(res.Output, "801: line-801\n") || !strings.HasSuffix(res.Output, "1200: line-1200\n[loom: lines 801-1200 of 1200; file ends with a newline]") {
+		t.Fatalf("big1200 page 3 unexpected:\n%s", res.Output)
+	}
+
+	// 5. start_line past end.
+	res, err = Execute(ctx, "read_file", map[string]any{"path": "nl.txt", "start_line": 10}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Output != "[loom: start_line 10 is past the end; file has 3 lines]" {
+		t.Fatalf("past end got %q", res.Output)
+	}
+
+	// 6. CRLF file: no \r in entries, footer mentions CRLF, raw bytes preserved in Seen.
+	crlfRaw := "alpha\r\nbeta\r\ngamma\r\n"
+	writeRaw("crlf.txt", crlfRaw)
+	res, err = Execute(ctx, "read_file", map[string]any{"path": "crlf.txt"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(res.Output, "\r") {
+		t.Fatalf("CRLF output must not contain \\r: %q", res.Output)
+	}
+	wantCRLF := "1: alpha\n2: beta\n3: gamma\n[loom: lines 1-3 of 3; file ends with a newline; CRLF line endings]"
+	if res.Output != wantCRLF {
+		t.Fatalf("crlf.txt got:\n%q\nwant:\n%q", res.Output, wantCRLF)
+	}
+	// Stale-write guard (B6): write_file succeeds because Seen recorded raw CRLF bytes.
+	if _, err := Execute(ctx, "write_file", map[string]any{"path": "crlf.txt", "content": "updated\r\n"}, cfg); err != nil {
+		t.Fatalf("write_file after read_file on CRLF failed: %v", err)
+	}
+
+	// 7. B5: search does not match phantom trailing empty line after final \n.
+	searchRes, err := Execute(ctx, "search", map[string]any{"path": "nl.txt", "pattern": "^$"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if searchRes.Output != "" {
+		t.Fatalf("search on nl.txt for ^$ should be empty, got %q", searchRes.Output)
+	}
+	// B5: diffLines matches B1 line count.
+	if got := len(diffLines("alpha\nbeta\ngamma\n")); got != 3 {
+		t.Fatalf("diffLines count = %d, want 3", got)
+	}
+	if got := len(diffLines("")); got != 0 {
+		t.Fatalf("diffLines empty count = %d, want 0", got)
 	}
 }

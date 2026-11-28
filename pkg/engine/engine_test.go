@@ -68,6 +68,7 @@ func TestRunTaskExit0AndPrefixStability(t *testing.T) {
 func TestRunTaskExit2OnPolicyViolation(t *testing.T) {
 	ws := t.TempDir()
 	pol := policy.DefaultPolicyConfig(ws)
+	pol.PHIMode = true // a path escape ends the run only in PHI mode
 
 	mock := providers.NewScriptedMockProvider(
 		providers.Response{
@@ -90,6 +91,25 @@ func TestRunTaskExit2OnPolicyViolation(t *testing.T) {
 
 	if res.ExitCode != policy.ExitHarnessErr {
 		t.Fatalf("expected ExitHarnessErr (2), got %d", res.ExitCode)
+	}
+}
+
+func TestRunTaskPathEscapeIsRecoverable(t *testing.T) {
+	ws := t.TempDir()
+	pol := policy.DefaultPolicyConfig(ws)
+	mock := providers.NewScriptedMockProvider(
+		providers.Response{ToolCalls: []compact.ToolCall{{ID: "call_escape", Name: "read_file",
+			Arguments: map[string]any{"path": "../../etc/passwd"}}}},
+		providers.Response{Content: "done"},
+	)
+	var traceBuf bytes.Buffer
+	res := RunTask(context.Background(), TaskSpec{TaskID: "t-002b", Instruction: "Attempt path escape"}, pol, mock,
+		trace.NewWriter(&traceBuf))
+	if res.ExitCode == policy.ExitHarnessErr || res.Status == "policy_violation" {
+		t.Fatalf("a path escape outside PHI mode must not end the run: %+v", res)
+	}
+	if !strings.Contains(traceBuf.String(), `"kind":"path_escape"`) {
+		t.Errorf("expected a policy_violation_recovered path_escape event, got:\n%s", traceBuf.String())
 	}
 }
 
@@ -227,13 +247,14 @@ func TestToolErrorStrikeLimit(t *testing.T) {
 		script = append(script, toolCallResp("c", "read_file", map[string]any{"path": "missing.txt"}))
 	}
 	mock := providers.NewScriptedMockProvider(script...)
-	spec := TaskSpec{TaskID: "t", Instruction: "go", Constraints: TaskConstraints{MaxTurns: 10}}
+	limit := 3
+	spec := TaskSpec{TaskID: "t", Instruction: "go", Constraints: TaskConstraints{MaxTurns: 10, MaxConsecutiveToolErrors: &limit}}
 	res := RunTask(context.Background(), spec, pol, mock, trace.NewWriter(&bytes.Buffer{}))
 	if res.ExitCode != policy.ExitTaskFail || res.Status != "tool_error_strikes" {
 		t.Fatalf("expected exit 1 tool_error_strikes, got %d %s", res.ExitCode, res.Status)
 	}
-	if res.Turns != MaxToolStrikes {
-		t.Fatalf("expected stop at turn %d, got %d", MaxToolStrikes, res.Turns)
+	if res.Turns != limit {
+		t.Fatalf("expected stop at turn %d, got %d", limit, res.Turns)
 	}
 }
 
@@ -301,7 +322,8 @@ func TestRepeatedPolicyViolationHitsStrikeLimit(t *testing.T) {
 	for i := 0; i < 6; i++ {
 		script = append(script, toolCallResp("c", "run_command", map[string]any{"argv": []string{"rm", "-rf", "/"}}))
 	}
-	spec := TaskSpec{TaskID: "t", Instruction: "go", Constraints: TaskConstraints{MaxTurns: 10}}
+	limit := 3
+	spec := TaskSpec{TaskID: "t", Instruction: "go", Constraints: TaskConstraints{MaxTurns: 10, MaxConsecutiveToolErrors: &limit}}
 	res := RunTask(context.Background(), spec, pol, providers.NewScriptedMockProvider(script...), trace.NewWriter(&bytes.Buffer{}))
 	if res.ExitCode != policy.ExitTaskFail || res.Status != "tool_error_strikes" {
 		t.Fatalf("expected tool_error_strikes, got %d %s", res.ExitCode, res.Status)

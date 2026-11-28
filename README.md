@@ -40,7 +40,7 @@ Run `loom` with no arguments (exit 2) or `loom --help` (exit 0) for the full lis
 | Flag | Meaning |
 |---|---|
 | `-p "<text>"` | one-shot instruction (or `loom run --task-file task.json`) |
-| `--provider` | `auto`, `ollama`, `openai`, `anthropic`, `gemini`, `google-agent-platform`, `typesafe`, `mock` |
+| `--provider` | `auto`, `ollama`, `openai`, `anthropic`, `gemini`, `google-agent-platform`, `google-agent-platform-openai`, `typesafe`, `mock` |
 | `--model` | model id (provider default otherwise; see "Models" below) |
 | `--workspace` | workspace root; all file access is confined here |
 | `--allow-cmd "git status"` | allow a command prefix for `run_command` (repeatable; none by default). On `loom run` it is unioned with task.json `constraints.allow_commands`, then intersected with global/agent layers |
@@ -50,11 +50,15 @@ Run `loom` with no arguments (exit 2) or `loom --help` (exit 0) for the full lis
 | `--max-disallowed-tool-requests N` | end with status `constraint_failure` (exit 1) once one tool is refused more than N times (not exposed, not allowlisted, path not allowed); spec `constraints.max_disallowed_tool_requests`; unset = no limit |
 | `--max-cmd-timeout S` | `run_command` `timeout_s` clamp (default 300): integer seconds or duration like `10m`; flag > `constraints.max_cmd_timeout_sec` > `LOOM_MAX_CMD_TIMEOUT` |
 | `--max-tool-result-bytes N`, `--keep-tool-results K` | cap each tool result fed back to the model (default 16384, 256..262144); keep only the last K results verbatim, older ones become their first lines (also `run`/`resume`, spec `constraints.max_tool_result_bytes` / `constraints.keep_tool_results`) |
+| `--model-config PATH`, `--reserve-tokens N` | per-model context/output budgets from a JSON file (`LOOM_MODEL_CONFIG`; template `examples/models.example.json`); see docs/contract.md |
+| `--max-consecutive-tool-errors N` | end with `tool_error_strikes` (exit 1) after N consecutive tool errors (default 0 = unlimited) |
+| `constraints.readonly_commands` (task spec) | enable the shell-less `run_readonly` tool for `git` and/or `glab` (off by default); see docs/contract.md |
 | `--max-output-tokens N` | per-response output cap (also `run`/`resume`); flag > spec > `LOOM_MAX_OUTPUT_TOKENS` > 8192 |
 | `--max-turns`, `--max-total-tokens`, `--deadline`, `--max-tool-calls` | budgets |
 | `--trace file.jsonl`, `--json` | trace output, machine-readable result |
 | `loom resume <trace>` | continue an interrupted run |
 | `--context-in F` / `--context-out F` | continue a conversation from / write it to a `loom.context.v1` file (`-` = stdin/stdout; spec keys `context_in`/`context_out`) |
+| `--context-pack F` | inject an IKB context-pack text file (`-` = stdin) into the cached prefix: `ikb search ... --format context-pack \| loom -p '<task>' --context-pack -` (spec key `context_pack`) |
 | `loom capabilities --json` | tools and providers as JSON |
 
 Keys: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`, `TYPESAFE_API_KEY`.
@@ -173,6 +177,7 @@ Nothing here is needed to use loom. These features only activate when Nexus file
 - **Token store**: key lookup order per provider is the standard env var, then the `NEXUS_*` alias (`NEXUS_ANTHROPIC_API_KEY`, `NEXUS_OPENAI_API_KEY`, `NEXUS_GEMINI_API_KEY`, `NEXUS_GOOGLE_AGENT_API_KEY`), then `$NEXUS_CONFIG_HOME/tokens.env` (default `~/.config/nexus/tokens.env`) only if that file exists. `IKB_MCP_TOKEN` from it is injected only into `ikb` subprocesses.
 
 - **google-agent-platform**: the only provider with extra required config: a GCP project via `NEXUS_GCP_PROJECT` (optional `NEXUS_GCP_LOCATION`, default `global`) or a JSON file `{"project","location"}` at `NEXUS_GAP_CREDIT_CONFIG` / `$NEXUS_CONFIG_HOME/google-agent-platform-credit.json`. Without it the provider fails with a clear error; all other providers are independent of nexus.
+- **google-agent-platform-openai**: Agent Platform's OpenAI-compatible endpoint for partner/open models (e.g. `openai/gpt-oss-120b-maas`); same project/location config, key sent as `x-goog-api-key`. `LOOM_EXTRA_BODY` (JSON object merged into OpenAI-compatible chat requests) and `LOOM_GENERATION_CONFIG` (merged into Gemini `generationConfig`) carry model-card sampling and thinking settings.
 
 ### Use from nexus.lite
 

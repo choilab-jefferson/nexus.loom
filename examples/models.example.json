@@ -1,0 +1,12 @@
+{
+  "models": [
+    {
+      "provider": "google-agent-platform",
+      "model": "<model-id>",
+      "context_window": 0,
+      "max_output_tokens": 0,
+      "reserve_tokens": 0,
+      "keep_recent_tokens": 0
+    }
+  ]
+}
