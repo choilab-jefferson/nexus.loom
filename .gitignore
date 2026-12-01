@@ -1,0 +1,16 @@
+bin/
+/loom
+*.jsonl
+.worktrees/
+.wiki-state.json
+__pycache__/
+.pytest_cache/
+build/
+bench/.venv
+bench/.tools
+bench/runs
+bench/pi-agent/*
+!bench/pi-agent/models.json
+bench/.cache
+bench/.swe-envs
+bench/tasks-swe/*/repo

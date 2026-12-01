@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use Loom in your research or workflows, please cite it as below."
+title: "Loom: Zero-Dependency Go Sandboxed Single-Agent Execution CLI"
+type: software
+authors:
+  - family-names: Choi
+    given-names: Wookjin
+    orcid: "https://orcid.org/0000-0001-8038-5876"
+    affiliation: "Sidney Kimmel Medical College, Thomas Jefferson University"
+repository-code: "https://github.com/choilab-jefferson/nexus.loom"
+url: "https://qradiomics.com/loom/"
+license: MIT
+version: "0.6.0"
+date-released: "2026-12-01"
+keywords:
+  - ai-agents
+  - golang
+  - cli
+  - sandbox
+  - llm
+  - ollama
