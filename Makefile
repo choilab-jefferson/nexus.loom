@@ -16,3 +16,6 @@ test-nocgo:
 
 clean:
 	rm -rf bin/ loom
+
+# Internal benchmark targets live in bench/bench.mk (bench/ is not part of the public snapshot).
+-include bench/bench.mk

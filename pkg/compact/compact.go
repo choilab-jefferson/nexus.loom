@@ -100,13 +100,52 @@ func EstimateTotalTokens(prefix PrefixHeader, msgs []Message) int {
 	return total
 }
 
+// DefaultTargetFraction is the low watermark, as a fraction of MaxContextTokens, that a
+// compaction folds down to when CompactionOptions.TargetTokens is 0. Compaction still
+// triggers at MaxContextTokens; folding past the trigger gives the following turns headroom
+// so one compaction buys several turns instead of one (hysteresis).
+const DefaultTargetFraction = 0.8
+
+// TargetTokensFor returns the fold target for a max: DefaultTargetFraction of max, at
+// least 1 for a positive max.
+func TargetTokensFor(max int) int {
+	if max <= 0 {
+		return 0
+	}
+	t := int(float64(max) * DefaultTargetFraction)
+	if t < 1 {
+		t = 1
+	}
+	return t
+}
+
 // CompactionOptions configures CompactMessagesWithOptions.
 type CompactionOptions struct {
+	// MaxContextTokens is the trigger: compaction runs when the context exceeds it.
 	MaxContextTokens int
+	// TargetTokens is the low watermark folding stops at once triggered. 0 means
+	// TargetTokensFor(MaxContextTokens); a value above MaxContextTokens is clamped to it.
+	// Ignored by Force, which folds every eligible message.
+	TargetTokens     int
 	KeepRecentMsgs   int
 	KeepRecentTokens int
 	CurrentTokens    int
 	Force            bool
+}
+
+// EffectiveTarget returns the fold target after defaulting and clamping.
+func (o CompactionOptions) EffectiveTarget() int {
+	if o.MaxContextTokens <= 0 {
+		return 0
+	}
+	t := o.TargetTokens
+	if t <= 0 {
+		t = TargetTokensFor(o.MaxContextTokens)
+	}
+	if t > o.MaxContextTokens {
+		t = o.MaxContextTokens
+	}
+	return t
 }
 
 // CompactMessages enforces Invariant I3 (Prefix-Preserving Pre-Send Compaction).
@@ -185,9 +224,10 @@ func CompactMessagesWithOptions(prefix PrefixHeader, msgs []Message, opts Compac
 		return int(float64(est)*scale + 0.5)
 	}
 
+	target := opts.EffectiveTarget()
 	foldRange := func(limit int) {
 		for i := 0; i < limit; i++ {
-			if !opts.Force && opts.MaxContextTokens > 0 && scaledTotal(out) <= opts.MaxContextTokens {
+			if !opts.Force && target > 0 && scaledTotal(out) <= target {
 				break
 			}
 			// Never mutate initial user prompt or non-tool messages.

@@ -79,6 +79,21 @@ func ValidName(s string) error {
 	return nil
 }
 
+// ValidSender checks a message sender. Unlike a target it is never a file or directory name, so a structured
+// address such as `uid/project/iid` is allowed (as nexus.lite validate_sender): only empty, `.`, `..`, control
+// characters and backslash are refused.
+func ValidSender(s string) error {
+	if s == "" || s == "." || s == ".." || strings.Contains(s, "\\") {
+		return fmt.Errorf("invalid sender %q", s)
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("invalid sender %q: control character", s)
+		}
+	}
+	return nil
+}
+
 // Message is one message file (nexus.filebus.msg v1, spec section 5.1).
 type Message struct {
 	V         int             `json:"v"`
@@ -359,7 +374,10 @@ func (b *Bus) Send(o Outgoing) (Message, error) {
 	if err := validTargetName(o.Target); err != nil {
 		return Message{}, err
 	}
-	if o.Sender == "" || o.Kind == "" || strings.ContainsAny(o.Sender+o.Kind, "\x00\n") {
+	if err := ValidSender(o.Sender); err != nil {
+		return Message{}, err
+	}
+	if o.Kind == "" || strings.ContainsAny(o.Kind, "\x00\n") {
 		return Message{}, errors.New("sender and kind are required")
 	}
 	id := b.allocID(o.Target)

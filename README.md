@@ -1,6 +1,10 @@
 # Loom
 
-Loom is a small, dependency-free (Go stdlib only) agent CLI. It runs one bounded coding task against a model of your choice (Ollama, Anthropic, OpenAI, Gemini, ...) with a fixed tool set (read, search, edit, write, allowlisted commands, background jobs), a workspace sandbox, hard turn/token/time budgets, and a JSONL trace. It is built to run unattended as a leaf worker, and works standalone with zero configuration files.
+[![Release](https://img.shields.io/github/v/release/choilab-jefferson/nexus.loom)](https://github.com/choilab-jefferson/nexus.loom/releases/latest)
+[![Go 1.22+](https://img.shields.io/badge/go-1.22%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/dl/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+Loom is a small, dependency-free (Go stdlib only) agent CLI. It runs one bounded coding task against a model of your choice (Ollama, Anthropic, OpenAI, Gemini, ...) with a fixed tool set (read, search, edit, write, allowlisted commands, background jobs), workspace-confined file tools, hard turn/token/time budgets, and a JSONL trace. It is built to run unattended as a leaf worker, and works standalone with no configuration files (it does read a few optional host files and env vars; see [Nexus integration](#nexus-integration-optional)). Loom is not an OS sandbox: run it inside one when the inputs are untrusted.
 
 Loom is a single-agent CLI: one agent, one bounded task per run. It has no sub-agent or orchestration features; multi-agent orchestration belongs to nexus (see [Use from nexus.lite](#use-from-nexuslite)). Switching providers is one flag: see [`examples/provider_switch.py`](examples/provider_switch.py).
 
@@ -11,7 +15,7 @@ Loom is a single-agent CLI: one agent, one bounded task per run. It has no sub-a
 ```bash
 go install github.com/choilab-jefferson/nexus.loom/cmd/loom@latest   # needs Go 1.22+
 make build            # from a clone; produces ./bin/loom
-# or download a prebuilt binary: https://github.com/choilab-jefferson/nexus.loom/releases/download/v0.2.3/loom-<os>-<arch>
+# or download a prebuilt binary: https://github.com/choilab-jefferson/nexus.loom/releases/latest
 # or install via nexus-lite (PyPI): pip install nexus-lite && nexus-lite loom install
 ```
 
@@ -42,7 +46,7 @@ Run `loom` with no arguments (exit 2) or `loom --help` (exit 0) for the full lis
 | `-p "<text>"` | one-shot instruction (or `loom run --task-file task.json`) |
 | `--provider` | `auto`, `ollama`, `openai`, `anthropic`, `gemini`, `google-agent-platform`, `google-agent-platform-openai`, `typesafe`, `mock` |
 | `--model` | model id (provider default otherwise; see "Models" below) |
-| `--workspace` | workspace root; all file access is confined here |
+| `--workspace` | workspace root; the file tools (`read_file`, `search`, `edit_file`, `write_file`) are confined here. `run_command` / `job_start` children are not |
 | `--allow-cmd "git status"` | allow a command prefix for `run_command` (repeatable; none by default). On `loom run` it is unioned with task.json `constraints.allow_commands`, then intersected with global/agent layers |
 | `--pass-env NAME[,NAME\|PREFIX*]` | extra env vars for `run_command` children (repeatable; also `run`/`resume`, spec `constraints.pass_env`). ML defaults (PYTHONPATH, CUDA_*, HF_HOME, ...) pass already; secrets (`*TOKEN*`, `*_API_KEY`, ...) only by exact name, with a warning |
 | `--tools a,b` | expose only these built-in tools to the model (repeatable; spec `constraints.tools`; default all). `run_command` is never exposed without `--allow-cmd`. A call to an unexposed tool returns a `tool_not_available` observation |
@@ -52,6 +56,8 @@ Run `loom` with no arguments (exit 2) or `loom --help` (exit 0) for the full lis
 | `--max-tool-result-bytes N`, `--keep-tool-results K` | cap each tool result fed back to the model (default 16384, 256..262144); keep only the last K results verbatim, older ones become their first lines (also `run`/`resume`, spec `constraints.max_tool_result_bytes` / `constraints.keep_tool_results`) |
 | `--model-config PATH`, `--reserve-tokens N` | per-model context/output budgets from a JSON file (`LOOM_MODEL_CONFIG`; template `examples/models.example.json`); see docs/contract.md |
 | `--max-consecutive-tool-errors N` | end with `tool_error_strikes` (exit 1) after N consecutive tool errors (default 0 = unlimited) |
+| `--max-repeat-calls N` | end with `repeated_call` (exit 1) after N consecutive identical tool calls (same tool and arguments, success or failure), with an in-band warning at N-1; spec `constraints.max_repeat_calls`; default 0 = off; 1 clamps to 2 so the model always gets one warned retry |
+| `--output-schema PATH` | the final answer must validate against this JSON Schema (also `run`/`resume`/`serve`, spec `constraints.output_schema`). Invalid answers are fed back for up to 2 retries (`constraints.output_schema_retries`), then `output_schema_invalid`, exit 1; the validated JSON is the output / `loom.result` body. Stdlib validator, documented subset, unsupported keywords rejected: docs/contract.md |
 | `constraints.readonly_commands` (task spec) | enable the shell-less `run_readonly` tool for `git` and/or `glab` (off by default); see docs/contract.md |
 | `--max-output-tokens N` | per-response output cap (also `run`/`resume`); flag > spec > `LOOM_MAX_OUTPUT_TOKENS` > 8192 |
 | `--max-turns`, `--max-total-tokens`, `--deadline`, `--max-tool-calls` | budgets |
@@ -59,6 +65,7 @@ Run `loom` with no arguments (exit 2) or `loom --help` (exit 0) for the full lis
 | `loom resume <trace>` | continue an interrupted run |
 | `--context-in F` / `--context-out F` | continue a conversation from / write it to a `loom.context.v1` file (`-` = stdin/stdout; spec keys `context_in`/`context_out`) |
 | `--context-pack F` | inject an IKB context-pack text file (`-` = stdin) into the cached prefix: `ikb search ... --format context-pack \| loom -p '<task>' --context-pack -` (spec key `context_pack`) |
+| `--on-compact-cmd "cmd.."` | after each compaction, run this allowlisted command (like `run_command`) and re-inject its stdout (8 KiB cap) as one user message; trace event `compaction_reinject` (spec key `on_compact_cmd`) |
 | `loom capabilities --json` | tools and providers as JSON |
 
 Keys: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`/`GOOGLE_API_KEY`, `TYPESAFE_API_KEY`.
@@ -81,6 +88,11 @@ With `--context-out -` stdout carries only the context; the result/`--json` outp
 A dangling `tool_call` or orphan `tool_result` is dropped with a note on stderr; invalid JSON or an
 unknown `schema_version` exits 2. `loom resume <trace>` (interrupted run) is unchanged. Format and rules:
 [docs/contract.md](docs/contract.md#conversation-context-loomcontextv1).
+
+## Fewer turns on dependent steps
+
+- `run_script(path, content, interpreter, args?)` writes the script (same checks as `write_file`) and runs `interpreter + [path] + args` (same checks as `run_command`) in one call. The argv is validated before the write, so a refused interpreter writes nothing. Throwaway helper scripts belong in `.loom/tmp/`: it is removed when the run ends (kept for resumable `paused`/`interrupted`/`budget_exhausted` runs) and never listed in `files_changed`; docs/contract.md "Scratch directory".
+- `run_command` and `run_script` take `then_read: [path, ...]` and `then_read_stdout_last_line: true`: after the command exits, loom appends those workspace files (read through `read_file`: same confinement, deny globs and caps; at most 8) under `--- then_read <path> ---`. A refused or missing file appends the `read_file` error text instead. Compute then read the next input in one call. See docs/contract.md "run_script and then_read".
 
 ## Background jobs
 
@@ -114,13 +126,15 @@ loom serve --bus-dir .nexus/bus --name loom-a1 --workspace . --provider anthropi
 | `--max-wall D`, `--idle-timeout D` | session wall-clock budget (exit 4); no message for D (exit 0) |
 | `--on-job-exit notify\|turn` | default `notify`: a job exit only emits a `job` message; `turn` also starts one synthetic user turn |
 | `--report-to NAME` | target for events outside a request (`started`, `job`, ...); default is the last requester |
+| `--reply-to NAME` | send every reply to NAME instead of the sender (structured senders like `uid/project/iid` are not bus targets) |
+| `--context-in F`, `--context-pack F` | seed the session from a `loom.context.v1` file (only when no state file exists yet); append a context-pack text file to the cached prefix |
 | `--poll-interval`, `--notify-tcp host:port` | poll fallback (default 1s, backs off while idle); optional loopback TCP wake-up endpoint |
 
 How it works: loom registers `sess/<ID>.json` (heartbeat every ttl/3), wakes on a Unix datagram (or the poll), and reads its inbox (cursor `_default`) **only at turn boundaries**. `loom.task` / `loom.prompt` runs one user turn on the persistent `loom.context.v1` (`state/<ID>.context.json`, kept across restarts) and answers with `loom.result` (status, exit code, usage, trace pointer). Control messages are handled and acked immediately:
 
 | Host -> loom | Effect |
 |---|---|
-| `loom.task` / `loom.prompt` | one user turn; `data.prompt` (or the body), `context_files`, `constraints` (budgets can only be lowered) |
+| `loom.task` / `loom.prompt` / `dm` | one user turn (`dm` = plain nexus/lite `bus send`, body is the prompt); `data.prompt` (or the body), `context_files`, `constraints` (budgets can only be lowered) |
 | `loom.inject` | append `messages` and workspace files (read under the usual path policy) to the context |
 | `loom.extract` | write `blob/<requester>/<id>.json` (`context` or `summary`) and reply `loom.extracted` with path and sha256 |
 | `loom.stop` | ack, emit `loom.state stopped`, exit 0; later messages stay unacked |
@@ -136,14 +150,15 @@ An unknown id fails fast on the first call with exit 2 and `loom: model "X" not 
 
 ## Safety model
 
-- File tools resolve symlinks and refuse paths outside `--workspace` or matching deny globs; `--read-glob` / `--write-glob` narrow them further (recoverable refusal).
-- Only the tools in `--tools` are offered to the model; `run_command` is offered only when a command is allowlisted.
+- File tools resolve symlinks and refuse paths outside `--workspace` (`path_escape`, also a write through a symlink) or matching deny globs; `--read-glob` / `--write-glob` narrow them further (`path_not_allowed`). `path_escape` and `path_not_allowed` are recoverable: the model gets a tool error, the attempt is traced as `policy_violation_recovered`, and the run continues. A path escape is fatal (exit 2) only in PHI mode; deny-glob matches and PHI cloud refusals are always fatal.
+- The OS sandbox around loom is the hard boundary. The workspace and glob limits confine loom's file tools only; they do not confine `run_command` / `job_start` children.
+- Only the tools in `--tools` are offered to the model; `run_command` and `run_script` are offered only when a command is allowlisted.
 - `run_command` children are not confined by the read/write globs: they run with your filesystem permissions. Do not rely on the globs to protect inputs when `run_command` is exposed.
-- `run_command` runs only allowlisted argv prefixes (global ∩ agent ∩ task), never through a shell; interpreter eval flags are rejected.
+- `run_command` and `run_script` run only allowlisted argv prefixes (global ∩ agent ∩ task), never through a shell; interpreter eval flags are rejected. A script's own file access is not confined by the globs (same as any `run_command` child).
 - `job_start` uses the same allowlist, env scrub and process-group kill as `run_command`; non-detached jobs are killed when the run exits, `detach` jobs outlive it.
 - API keys are scrubbed from child-process environments and redacted in errors.
 - Budgets (turns, tokens, tool calls, deadline) end the run with a defined exit code and trace.
-- Three consecutive tool errors stop the run.
+- Consecutive tool errors are unlimited by default (`MaxToolStrikes = 0`). `--max-consecutive-tool-errors N` (or `constraints.max_consecutive_tool_errors`) opts in to ending the run with `tool_error_strikes` (exit 1) after N in a row.
 
 ## Parallel runs
 
@@ -160,24 +175,24 @@ Many loom processes can run at once (e.g. one per task) if each has its own `--t
 |---|---|---|
 | `0` | `policy.ExitOK` | Task completed within turn budget |
 | `1` | `policy.ExitTaskFail` | Task failure: provider error, `max_turns` exhausted, tool-error strikes, or `constraint_failure` (repeated refused tool requests) |
-| `2` | `policy.ExitHarnessErr` | Fatal harness error, missing key, or `PolicyViolationError` |
+| `2` | `policy.ExitHarnessErr` | Fatal harness error, missing key, or a fatal `policy.ViolationError` (deny glob, PHI refusal, path escape in PHI mode) |
 | `3` | `policy.ExitEscalate` | Structured `escalation_required` JSON payload emitted on stdout |
 | `4` | `policy.ExitBudget` | Token, deadline or tool-call budget exhausted |
 | `130` | `policy.ExitInterrupted` | SIGINT/SIGTERM; resumable via `loom resume <trace>` |
 
-`loom capabilities --json` is the machine-readable contract (tools, providers, exit codes). Details: [`docs/spec/loom-v0.1.md`](docs/spec/loom-v0.1.md). Colab: [`docs/colab-quickstart.md`](docs/colab-quickstart.md).
+`loom capabilities --json` is the machine-readable contract (tools, providers, exit codes). Building your own harness around loom: [`docs/build-your-own-harness.md`](docs/build-your-own-harness.md). Details: [`docs/spec/loom-v0.1.md`](docs/spec/loom-v0.1.md). Colab: [`docs/colab-quickstart.md`](docs/colab-quickstart.md).
 
 ## Nexus integration (optional)
 
-Nothing here is needed to use loom. These features only activate when Nexus files exist or when you opt in.
+Nothing here is needed to use loom. These features only activate when the files or env vars exist or when you opt in. Loom is not free of host state: it reads `AGENTS.md`, the token store and `NEXUS_SENSITIVITY` as listed below (the standard provider env vars are read too).
 
-- **AGENTS.md autoload**: `AGENTS.md` found in the workspace or up to 4 parents is loaded into the prompt prefix. Disable with `--no-agents-md` or `LOOM_NO_AGENTS_MD=1`.
-- **Host-managed context**: loom reads no Nexus state. The host passes context via the prompt, `task_slice.context_files`, or `--context-in` / `--context-out`.
-- **`--phi`**: local-only model confinement (non-local endpoints are refused).
+- **AGENTS.md autoload**: the first non-empty `AGENTS.md` found walking up from the workspace to the enclosing git root (only the workspace itself when there is no git root; capped at 12,000 bytes) is loaded into the prompt prefix. Disable with `--no-agents-md` or `LOOM_NO_AGENTS_MD=1`.
+- **Host-managed context**: loom reads no Nexus STM or project state. The host passes context via the prompt, `task_slice.context_files`, or `--context-in` / `--context-out`.
+- **`--phi`**: local-only model confinement (non-local endpoints are refused). `NEXUS_SENSITIVITY=phi` in the environment turns it on too, even without the flag; it also makes a path escape fatal.
 - **Token store**: key lookup order per provider is the standard env var, then the `NEXUS_*` alias (`NEXUS_ANTHROPIC_API_KEY`, `NEXUS_OPENAI_API_KEY`, `NEXUS_GEMINI_API_KEY`, `NEXUS_GOOGLE_AGENT_API_KEY`), then `$NEXUS_CONFIG_HOME/tokens.env` (default `~/.config/nexus/tokens.env`) only if that file exists. `IKB_MCP_TOKEN` from it is injected only into `ikb` subprocesses.
 
 - **google-agent-platform**: the only provider with extra required config: a GCP project via `NEXUS_GCP_PROJECT` (optional `NEXUS_GCP_LOCATION`, default `global`) or a JSON file `{"project","location"}` at `NEXUS_GAP_CREDIT_CONFIG` / `$NEXUS_CONFIG_HOME/google-agent-platform-credit.json`. Without it the provider fails with a clear error; all other providers are independent of nexus.
-- **google-agent-platform-openai**: Agent Platform's OpenAI-compatible endpoint for partner/open models (e.g. `openai/gpt-oss-120b-maas`); same project/location config, key sent as `x-goog-api-key`. `LOOM_EXTRA_BODY` (JSON object merged into OpenAI-compatible chat requests) and `LOOM_GENERATION_CONFIG` (merged into Gemini `generationConfig`) carry model-card sampling and thinking settings.
+- **google-agent-platform-openai**: Agent Platform's OpenAI-compatible endpoint for partner/open models (e.g. `openai/gpt-oss-120b-maas`); same project/location config, key sent as `x-goog-api-key`. `LOOM_EXTRA_BODY` (JSON object merged into OpenAI-compatible chat requests) and `LOOM_GENERATION_CONFIG` (merged into Gemini `generationConfig`) carry model-card sampling and thinking settings. HTTP resilience: `LOOM_HTTP_TIMEOUT` sets the per-request HTTP timeout (Go duration like `90s`, or bare seconds; default `600s`, since non-streamed reasoning responses can take minutes before headers arrive). `LOOM_RETRY_MAX_WAIT` is the total wait budget for HTTP 429 responses that carry no `Retry-After` (same format; default `90s`; `0` falls back to the short 3-retry backoff). Without it, 429 retries wait 2, 4, 8, 16, 30, 30 s (each wait capped at 30 s, the last clipped to the budget); 5xx keeps the short 0.5/1/2 s backoff and a `Retry-After` header is honored as sent.
 
 ### Use from nexus.lite
 

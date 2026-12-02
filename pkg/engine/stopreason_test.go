@@ -21,8 +21,14 @@ func runOnce(t *testing.T, spec TaskSpec, resp ...providers.Response) TaskResult
 		providers.NewScriptedMockProvider(resp...), trace.NewWriter(&buf))
 }
 
+// noTruncRecovery is the old behaviour (max_output_truncations 0): end on the first truncation.
+func noTruncRecovery() TaskSpec {
+	zero := 0
+	return TaskSpec{Constraints: TaskConstraints{MaxOutputTruncations: &zero}}
+}
+
 func TestMaxTokensNoToolsIsNotSuccess(t *testing.T) {
-	res := runOnce(t, TaskSpec{}, providers.Response{Content: "cut off", RawStopReason: "max_tokens"})
+	res := runOnce(t, noTruncRecovery(), providers.Response{Content: "cut off", RawStopReason: "max_tokens"})
 	if res.Status != "max_tokens" || res.ExitCode == policy.ExitOK {
 		t.Fatalf("got %s/%d", res.Status, res.ExitCode)
 	}
@@ -32,7 +38,7 @@ func TestTruncatedToolCallNotExecuted(t *testing.T) {
 	tr := toolTurn(1)
 	tr.RawStopReason = "max_tokens"
 	// A second scripted turn would run if the tool call executed and the loop continued.
-	res := runOnce(t, TaskSpec{}, tr, providers.Response{Content: "ok", RawStopReason: "stop"})
+	res := runOnce(t, noTruncRecovery(), tr, providers.Response{Content: "ok", RawStopReason: "stop"})
 	if res.Status != "max_tokens" || res.ExitCode == policy.ExitOK || res.Turns != 1 {
 		t.Fatalf("truncated tool call not stopped: %s/%d turns=%d", res.Status, res.ExitCode, res.Turns)
 	}
@@ -53,7 +59,7 @@ func TestStopReasonTable(t *testing.T) {
 			if withTool {
 				r.ToolCalls = []compact.ToolCall{{ID: "c", Name: "list_dir", Arguments: map[string]any{"path": "."}}}
 			}
-			res := runOnce(t, TaskSpec{}, r, providers.Response{Content: "ok", RawStopReason: "stop"})
+			res := runOnce(t, noTruncRecovery(), r, providers.Response{Content: "ok", RawStopReason: "stop"})
 			if res.Status != want || res.ExitCode == policy.ExitOK {
 				t.Errorf("%s tool=%v: got %s/%d want %s", raw, withTool, res.Status, res.ExitCode, want)
 			}
@@ -113,7 +119,7 @@ func TestSchemaVersionOnResultAndTrace(t *testing.T) {
 }
 
 func TestMaxTokensHintAndPrecedence(t *testing.T) {
-	res := runOnce(t, TaskSpec{}, providers.Response{Content: "cut off", RawStopReason: "max_tokens"})
+	res := runOnce(t, noTruncRecovery(), providers.Response{Content: "cut off", RawStopReason: "max_tokens"})
 	if !strings.Contains(res.Output, "--max-output-tokens") || !strings.Contains(res.Output, "LOOM_MAX_OUTPUT_TOKENS") || !strings.HasPrefix(res.Output, "cut off") {
 		t.Fatalf("missing hint: %q", res.Output)
 	}
@@ -170,5 +176,60 @@ func TestStopEventPerTurnUsageSumsToFinal(t *testing.T) {
 	}
 	if res.Usage.CacheReadTokens != 40 || res.Usage.CacheCreationTokens != 7 {
 		t.Fatalf("cache usage %+v", res.Usage)
+	}
+}
+
+func TestReasoningTokensReachStopAndDoneNotDoubleCounted(t *testing.T) {
+	pol := policy.DefaultPolicyConfig(t.TempDir())
+	mock := providers.NewScriptedMockProvider(
+		providers.Response{Content: "ok", RawStopReason: "stop", PromptTokens: 100, OutputTokens: 50, ReasoningTokens: 30},
+	)
+	var buf bytes.Buffer
+	res := RunTask(context.Background(), TaskSpec{TaskID: "r1", Agent: "coder", Instruction: "x", Constraints: TaskConstraints{MaxTurns: 2}}, pol, mock, trace.NewWriter(&buf))
+	if res.ExitCode != policy.ExitOK {
+		t.Fatalf("exit %d: %s", res.ExitCode, res.Output)
+	}
+	if res.Usage.ReasoningTokens != 30 || res.Usage.CompletionTokens != 50 || res.Usage.TotalTokens != 150 {
+		t.Fatalf("usage %+v", res.Usage)
+	}
+	var sawStop, sawDone bool
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		var ev map[string]any
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatal(err)
+		}
+		switch ev["t"] {
+		case "stop":
+			sawStop = true
+			if ev["reasoning_tokens"] != float64(30) || ev["output_tokens"] != float64(50) || ev["total_tokens"] != float64(150) {
+				t.Fatalf("stop event %v", ev)
+			}
+		case "done":
+			sawDone = true
+			u := ev["usage"].(map[string]any)
+			if u["reasoning_tokens"] != float64(30) || u["completion_tokens"] != float64(50) {
+				t.Fatalf("done usage %v", u)
+			}
+		}
+	}
+	if !sawStop || !sawDone {
+		t.Fatal("missing stop/done event")
+	}
+	// The TaskResult JSON (result file / loom.result data.usage) carries it too.
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		Usage           map[string]any `json:"usage"`
+		CumulativeUsage map[string]any `json:"cumulative_usage"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	for k, u := range map[string]map[string]any{"usage": out.Usage, "cumulative_usage": out.CumulativeUsage} {
+		if u["reasoning_tokens"] != float64(30) || u["completion_tokens"] != float64(50) || u["total_tokens"] != float64(150) {
+			t.Fatalf("result %s = %v", k, u)
+		}
 	}
 }

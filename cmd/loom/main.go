@@ -17,6 +17,7 @@ import (
 
 	"github.com/choilab-jefferson/nexus.loom/pkg/engine"
 	"github.com/choilab-jefferson/nexus.loom/pkg/filebus"
+	"github.com/choilab-jefferson/nexus.loom/pkg/jsonschema"
 	"github.com/choilab-jefferson/nexus.loom/pkg/policy"
 	"github.com/choilab-jefferson/nexus.loom/pkg/providers"
 	"github.com/choilab-jefferson/nexus.loom/pkg/tools"
@@ -57,6 +58,7 @@ Core flags:
   --model string       model identifier
   --workspace dir      workspace root (default ".")
   --max-turns N        maximum agent turns (default 8)
+  --output-schema PATH JSON Schema file; the final answer must validate (2 retries, then exit 1)
   --turn-warning W     warn W turns before --max-turns (default 5; 0 disables warn notice)
   --no-turn-notices    disable both warn and final-turn notices
   --allow-cmd "cmd.."  allowlisted command prefix (repeatable)
@@ -70,6 +72,8 @@ Core flags:
                        path_not_allowed); unset = no limit
   --max-consecutive-tool-errors N   end with tool_error_strikes (exit 1) after N consecutive
                        tool errors (0 = unlimited, default 0)
+  --max-repeat-calls N end with repeated_call (exit 1) after N consecutive identical tool calls
+                       (same tool and arguments, success or failure; warns at N-1; 0 = off, default 0; min 2)
   --max-total-tokens N, --deadline 90s, --max-tool-calls N   budgets (0 = unlimited)
   --max-output-tokens N per-response output cap (flag > spec > model-config > LOOM_MAX_OUTPUT_TOKENS > 8192)
   --max-context-tokens N  compaction threshold (flag > spec > context_window-reserve_tokens > LOOM_MAX_CONTEXT_TOKENS > 28000)
@@ -79,6 +83,8 @@ Core flags:
   --pass-env NAME[,NAME|PREFIX*]  extra env for run_command children (repeatable; secret names only by exact match)
   --context-in F, --context-out F  continue from / write a loom.context.v1 file ("-" = stdin/stdout)
   --context-pack F     inject an IKB context-pack text file ("-" = stdin) into the cached prefix
+  --on-compact-cmd "cmd.."  after each compaction, run this allowlisted command (like run_command) and
+                       re-inject its stdout (capped at 8 KiB) as one user message
   --trace file         JSONL trace path
   --json               emit result as JSON
   --no-agents-md       do not load AGENTS.md into the prompt (or LOOM_NO_AGENTS_MD=1)
@@ -139,6 +145,8 @@ type budgetFlags struct {
 	turnWarning       *optionalIntFlag
 	noTurnNotices     *bool
 	maxConsecToolErrs *optionalIntFlag
+	maxRepeatCalls    *optionalIntFlag
+	outputSchema      *string
 }
 
 func addBudgetFlags(fs *flag.FlagSet) budgetFlags {
@@ -156,6 +164,8 @@ func addBudgetFlags(fs *flag.FlagSet) budgetFlags {
 	fs.Var(turnWarning, "turn-warning", "emit a notice W turns before --max-turns (default 5; 0 disables warn notice)")
 	maxConsecToolErrs := &optionalIntFlag{}
 	fs.Var(maxConsecToolErrs, "max-consecutive-tool-errors", "end with tool_error_strikes (exit 1) after N consecutive tool errors (0 = unlimited, default 0)")
+	maxRepeatCalls := &optionalIntFlag{}
+	fs.Var(maxRepeatCalls, "max-repeat-calls", "end with repeated_call (exit 1) after N consecutive identical tool calls, success or failure (0 = off, default 0)")
 	return budgetFlags{
 		maxCmdTimeout:     maxCmdTimeout,
 		passEnv:           &passEnv,
@@ -171,6 +181,8 @@ func addBudgetFlags(fs *flag.FlagSet) budgetFlags {
 		turnWarning:       turnWarning,
 		noTurnNotices:     fs.Bool("no-turn-notices", false, "disable turn-cap warning and final-turn notices"),
 		maxConsecToolErrs: maxConsecToolErrs,
+		maxRepeatCalls:    maxRepeatCalls,
+		outputSchema:      fs.String("output-schema", "", "JSON Schema file: the final answer must validate (supported subset: docs/contract.md); invalid answers are fed back for up to 2 retries, then exit 1"),
 	}
 }
 
@@ -233,6 +245,9 @@ func (b budgetFlags) apply(spec *engine.TaskSpec) {
 	if b.maxConsecToolErrs != nil && b.maxConsecToolErrs.v != nil {
 		spec.Constraints.MaxConsecutiveToolErrors = b.maxConsecToolErrs.v
 	}
+	if b.maxRepeatCalls != nil && b.maxRepeatCalls.v != nil {
+		spec.Constraints.MaxRepeatCalls = b.maxRepeatCalls.v
+	}
 	for _, raw := range *b.passEnv {
 		for _, name := range strings.Split(raw, ",") {
 			name = strings.TrimSpace(name)
@@ -241,6 +256,23 @@ func (b budgetFlags) apply(spec *engine.TaskSpec) {
 			}
 		}
 	}
+}
+
+// applyOutputSchema loads --output-schema PATH into the constraints (flag > task.json). An
+// unreadable or unsupported schema is a config error (exit 2) reported by the caller.
+func (b budgetFlags) applyOutputSchema(spec *engine.TaskSpec) error {
+	if b.outputSchema == nil || *b.outputSchema == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(*b.outputSchema)
+	if err != nil {
+		return fmt.Errorf("--output-schema: %w", err)
+	}
+	if _, err := jsonschema.Compile(raw); err != nil {
+		return fmt.Errorf("--output-schema %s: %w", *b.outputSchema, err)
+	}
+	spec.Constraints.OutputSchema = json.RawMessage(raw)
+	return nil
 }
 
 // secondsFlag parses integer seconds ("600") or a duration ("10m") into whole seconds.
@@ -419,6 +451,28 @@ func capabilitiesMap() map[string]any {
 			"default":  0,
 			"elided":   "[loom:elided bytes=N lines=N] followed by the first lines",
 		},
+		"repeat_call_guard": map[string]any{
+			"flag":            "--max-repeat-calls",
+			"task_key":        "constraints.max_repeat_calls",
+			"default":         0,
+			"terminal_status": "repeated_call",
+			"trace_event":     "repeated_call",
+			"min":             engine.MinRepeatCalls,
+			"note":            "counts consecutive calls with the same tool and arguments regardless of success; in-band warning at N-1; 0 = off; 1 clamps to 2",
+		},
+		"text_tool_call_nudge": map[string]any{
+			"task_key":    "constraints.max_text_tool_call_nudges",
+			"default":     engine.DefaultTextToolCallNudges,
+			"trace_event": "text_tool_call",
+			"note":        "a reply with no native tool calls whose whole content is a JSON tool call (bare, one code fence, or <tool_call>/<|call|> wrapped) for an offered tool is not accepted as final: one in-band notice per nudge, then accepted as the final answer; 0 = off; no flag; runs before output_schema validation",
+		},
+		"output_truncation_recovery": map[string]any{
+			"task_key":        "constraints.max_output_truncations",
+			"default":         engine.DefaultOutputTruncations,
+			"terminal_status": "max_tokens",
+			"trace_event":     "output_truncated",
+			"note":            "a response cut off at max_output_tokens keeps its text but never executes its tool calls; one in-band notice (write large files in parts) per recovery, then status max_tokens as before; 0 = end on the first truncation; never on the last turn; no flag",
+		},
 		"capability_restriction": map[string]any{
 			"flags":           []string{"--tools", "--read-glob", "--write-glob", "--max-disallowed-tool-requests"},
 			"task_keys":       []string{"tools", "read_globs", "write_globs", "max_disallowed_tool_requests"},
@@ -473,6 +527,10 @@ func runSubcommand(args []string) int {
 		spec.Agent = *agent
 	}
 	bf.apply(&spec)
+	if err := bf.applyOutputSchema(&spec); err != nil {
+		fmt.Fprintf(os.Stderr, "loom run error: %v\n", err)
+		return policy.ExitHarnessErr
+	}
 	cf.apply(&spec)
 	capf.apply(&spec)
 	spec.Constraints.AllowCommands = append(spec.Constraints.AllowCommands, parseAllowCmds(allowCmds)...)
@@ -522,6 +580,10 @@ func runPromptMode(args []string) int {
 		},
 	}
 	bf.apply(&spec)
+	if err := bf.applyOutputSchema(&spec); err != nil {
+		fmt.Fprintf(os.Stderr, "loom error: %v\n", err)
+		return policy.ExitHarnessErr
+	}
 	cf.apply(&spec)
 	capf.apply(&spec)
 
@@ -755,6 +817,10 @@ func runResume(args []string) int {
 	}
 	spec := cf.Checkpoint.Spec
 	bf.apply(&spec)
+	if err := bf.applyOutputSchema(&spec); err != nil {
+		fmt.Fprintf(os.Stderr, "loom resume error: %v\n", err)
+		return policy.ExitHarnessErr
+	}
 
 	pol := policy.DefaultPolicyConfig(cf.Meta.Workspace)
 	pol.PHIMode = cf.Meta.PHI

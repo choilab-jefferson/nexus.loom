@@ -13,13 +13,14 @@ import (
 )
 
 // contextFlags are --context-in / --context-out (run and prompt mode).
-type contextFlags struct{ in, out, pack *string }
+type contextFlags struct{ in, out, pack, onCompact *string }
 
 func addContextFlags(fs *flag.FlagSet) contextFlags {
 	return contextFlags{
-		in:   fs.String("context-in", "", "continue from a loom.context.v1 JSON file (\"-\" = stdin); the new -p prompt is appended"),
-		pack: fs.String("context-pack", "", "inject an IKB context-pack text file (\"-\" = stdin) into the cached prefix, before the instruction"),
-		out:  fs.String("context-out", "", "write the updated loom.context.v1 JSON here after the run (\"-\" = stdout; result then goes to stderr)"),
+		in:        fs.String("context-in", "", "continue from a loom.context.v1 JSON file (\"-\" = stdin); the new -p prompt is appended"),
+		pack:      fs.String("context-pack", "", "inject an IKB context-pack text file (\"-\" = stdin) into the cached prefix, before the instruction"),
+		onCompact: fs.String("on-compact-cmd", "", "command line (split on whitespace, no shell; must match --allow-cmd) run after each compaction; its stdout is re-injected as one user message"),
+		out:       fs.String("context-out", "", "write the updated loom.context.v1 JSON here after the run (\"-\" = stdout; result then goes to stderr)"),
 	}
 }
 
@@ -32,6 +33,9 @@ func (c contextFlags) apply(spec *engine.TaskSpec) {
 	}
 	if *c.out != "" {
 		spec.ContextOut = *c.out
+	}
+	if *c.onCompact != "" {
+		spec.OnCompactCmd = *c.onCompact
 	}
 }
 

@@ -206,6 +206,9 @@ func (p *OpenAIProvider) Chat(ctx context.Context, prefix compact.PrefixHeader, 
 			PromptTokensDetails struct {
 				CachedTokens int `json:"cached_tokens"`
 			} `json:"prompt_tokens_details"`
+			CompletionTokensDetails struct {
+				ReasoningTokens int `json:"reasoning_tokens"`
+			} `json:"completion_tokens_details"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
@@ -237,6 +240,7 @@ func (p *OpenAIProvider) Chat(ctx context.Context, prefix compact.PrefixHeader, 
 		PromptTokens:    parsed.Usage.PromptTokens,
 		OutputTokens:    parsed.Usage.OutTokens,
 		CacheReadTokens: parsed.Usage.PromptTokensDetails.CachedTokens,
+		ReasoningTokens: parsed.Usage.CompletionTokensDetails.ReasoningTokens,
 		Model:           p.Model,
 		Provider:        label,
 	}, nil

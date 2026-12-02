@@ -150,6 +150,9 @@ func TestCompactionUsesProviderPromptTokensOverEstimate(t *testing.T) {
 	for _, ev := range traceEvents(t, &buf) {
 		if ev["t"] == "compaction" && ev["reason"] == "threshold" {
 			compEv = ev
+			if tt, ok := ev["target_tokens"].(float64); !ok || tt != float64(compact.TargetTokensFor(1500)) {
+				t.Fatalf("threshold compaction event target_tokens = %v, want %d", ev["target_tokens"], compact.TargetTokensFor(1500))
+			}
 		}
 		if ev["t"] == "turn_start" && ev["turn"] == float64(4) {
 			sawDecision = int(ev["context_tokens_used_for_decision"].(float64))
@@ -193,6 +196,9 @@ func TestContextOverflowCompactAndRetry(t *testing.T) {
 	for _, ev := range traceEvents(t, &buf1) {
 		if ev["t"] == "compaction" && ev["reason"] == "overflow" {
 			sawOverflow = true
+			if tt, ok := ev["target_tokens"].(float64); !ok || tt <= 0 {
+				t.Fatalf("overflow compaction event lacks target_tokens: %v", ev)
+			}
 		}
 	}
 	if !sawOverflow {

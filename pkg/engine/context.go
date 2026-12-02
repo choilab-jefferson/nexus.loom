@@ -179,5 +179,6 @@ func AddUsage(a, b Usage) Usage {
 	a.TotalTokens = a.PromptTokens + a.CompletionTokens
 	a.CacheCreationTokens += b.CacheCreationTokens
 	a.CacheReadTokens += b.CacheReadTokens
+	a.ReasoningTokens += b.ReasoningTokens
 	return a
 }

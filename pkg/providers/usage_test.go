@@ -69,3 +69,19 @@ func TestCacheTokensParsedPerProvider(t *testing.T) {
 		})
 	}
 }
+
+// Gemini reports thinking separately from candidatesTokenCount but bills it as
+// output; the provider folds it into OutputTokens and exposes it as ReasoningTokens.
+func TestGeminiThoughtsTokenCount(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"x"}]}}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":11,"thoughtsTokenCount":40,"totalTokenCount":54}}`))
+	}))
+	defer srv.Close()
+	resp, err := NewGeminiProvider(srv.URL, "k", "m", false).Chat(context.Background(), compact.PrefixHeader{SystemPrompt: "s"}, []compact.Message{{Role: "user", Content: "hi"}}, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.ReasoningTokens != 40 || resp.OutputTokens != 51 || resp.PromptTokens != 3 {
+		t.Fatalf("got %+v, want reasoning 40, output 51 (11+40), prompt 3", resp)
+	}
+}

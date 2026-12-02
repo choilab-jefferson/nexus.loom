@@ -697,7 +697,7 @@ func TestCapabilitiesLoopMode(t *testing.T) {
 	for _, k := range kinds {
 		have[k] = true
 	}
-	for _, k := range []string{"loom.task", "loom.prompt", "loom.inject", "loom.extract", "loom.stop", "loom.resume", "loom.result", "loom.extracted", "loom.state", "job"} {
+	for _, k := range []string{"loom.task", "loom.prompt", "loom.inject", "loom.extract", "loom.stop", "loom.resume", "dm", "loom.result", "loom.extracted", "loom.state", "job"} {
 		if !have[k] {
 			t.Errorf("kind %s not advertised", k)
 		}

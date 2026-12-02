@@ -2,9 +2,12 @@ package engine
 
 import (
 	"io/fs"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/choilab-jefferson/nexus.loom/pkg/policy"
 )
 
 const (
@@ -59,6 +62,72 @@ func loomOwnedExcluder(tracePath string) func(string) bool {
 		n := filepath.Base(p)
 		return n == base || n == base+".ckpt" || n == base+".lock" || strings.HasPrefix(n, ".ckpt-")
 	}
+}
+
+// scratchRel is the per-workspace scratch directory for throwaway helper scripts (workspace-relative, slash form).
+const scratchRel = ".loom/tmp"
+
+// scratchExcluder matches files under <workspace>/.loom/tmp (and a symlink or file named tmp there):
+// scratch files are removed at run end and never reported in files_changed. Nil for an empty workspace.
+func scratchExcluder(workspace string) func(string) bool {
+	if workspace == "" {
+		return nil
+	}
+	return func(p string) bool {
+		rel, err := filepath.Rel(workspace, p)
+		if err != nil {
+			return false
+		}
+		rel = filepath.ToSlash(rel)
+		return rel == scratchRel || strings.HasPrefix(rel, scratchRel+"/")
+	}
+}
+
+// ownedExcluder combines loom's own trace/checkpoint files and the scratch dir.
+func ownedExcluder(pol *policy.PolicyConfig, tracePath string) func(string) bool {
+	owned := loomOwnedExcluder(tracePath)
+	var scratch func(string) bool
+	if pol != nil {
+		scratch = scratchExcluder(pol.Workspace)
+	}
+	return func(p string) bool {
+		return (owned != nil && owned(p)) || (scratch != nil && scratch(p))
+	}
+}
+
+// scratchResumable reports whether a run ending with status may be continued by `loom resume` / `loom.resume`
+// (paused, interrupted, budget-stopped): its scratch files are kept so the resumed run can still use them.
+func scratchResumable(status string) bool {
+	return status == "paused" || status == "interrupted" || status == "budget_exhausted"
+}
+
+// removeScratch deletes <workspace>/.loom/tmp, then .loom itself when that leaves it empty. It acts only when
+// .loom and .loom/tmp are real directories (Lstat, never a symlink) under the symlink-resolved workspace, and
+// os.RemoveAll does not follow symlinks inside, so nothing outside the workspace is ever touched. Best effort.
+func removeScratch(workspace string) {
+	if workspace == "" {
+		return
+	}
+	abs, err := filepath.Abs(workspace)
+	if err != nil {
+		return
+	}
+	ws, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return
+	}
+	loomDir := filepath.Join(ws, ".loom")
+	tmp := filepath.Join(loomDir, "tmp")
+	for _, d := range []string{loomDir, tmp} {
+		fi, err := os.Lstat(d)
+		if err != nil || !fi.IsDir() {
+			return
+		}
+	}
+	if os.RemoveAll(tmp) != nil {
+		return
+	}
+	_ = os.Remove(loomDir) // succeeds only when empty (jobs/ etc. keep it)
 }
 
 func resolveDir(d string) string {

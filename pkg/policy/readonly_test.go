@@ -354,7 +354,7 @@ func TestCheckGitConfigList(t *testing.T) {
 	}
 	for _, key := range []string{
 		"filter.lfs.clean", "filter.x.smudge", "filter.x.process", "diff.external", "diff.x.command",
-		"diff.x.textconv", "core.fsmonitor", "core.hooksPath", "core.pager", "core.sshCommand",
+		"diff.x.textconv", "core.fsmonitor", "core.pager", "core.sshCommand",
 		"core.askPass", "core.worktree", "extensions.worktreeConfig", "gpg.program", "gpg.ssh.program", "include.path", "includeIf.gitdir:/x/.path",
 	} {
 		if err := CheckGitConfigList(rec("core.bare\nfalse", key+"\nval")); err == nil {
@@ -362,6 +362,10 @@ func TestCheckGitConfigList(t *testing.T) {
 		} else if k, _ := ViolationKindOf(err); k != KindAllowlist {
 			t.Errorf("%s: kind %v", key, k)
 		}
+	}
+	// core.hooksPath is overridden to /dev/null by the forced GIT_CONFIG_* env.
+	if err := CheckGitConfigList(rec("core.bare\nfalse", "core.hooksPath\n/repo/hooks")); err != nil {
+		t.Errorf("core.hooksPath refused: %v", err)
 	}
 	if err := CheckGitConfigList(rec("core.bare\ntrue")); err == nil {
 		t.Error("core.bare=true allowed")

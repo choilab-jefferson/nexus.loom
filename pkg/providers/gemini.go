@@ -330,6 +330,7 @@ func doGeminiGenerateContent(
 			PromptTokenCount int `json:"promptTokenCount"`
 			CandTokens       int `json:"candidatesTokenCount"`
 			CachedTokens     int `json:"cachedContentTokenCount"`
+			ThoughtsTokens   int `json:"thoughtsTokenCount"`
 		} `json:"usageMetadata"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
@@ -362,14 +363,21 @@ func doGeminiGenerateContent(
 	if promptToks <= 0 {
 		promptToks = compact.EstimateTotalTokens(prefix, msgs)
 	}
+	// Gemini reports thinking separately: candidatesTokenCount EXCLUDES
+	// thoughtsTokenCount (totalTokenCount = prompt + candidates + thoughts), yet
+	// thoughts are billed at the output rate. Fold them into OutputTokens so that
+	// OutputTokens is the billed output for every provider and ReasoningTokens is
+	// always a subset of it (as for OpenAI-compatible providers).
+	thoughts := parsed.UsageMetadata.ThoughtsTokens
 	return Response{
 		Content:         strings.Join(texts, "\n"),
 		ToolCalls:       tcs,
 		StopReason:      geminiStopReason(cand.FinishReason, tcs, strings.Join(texts, "\n")),
 		RawStopReason:   cand.FinishReason,
 		PromptTokens:    promptToks,
-		OutputTokens:    parsed.UsageMetadata.CandTokens,
+		OutputTokens:    parsed.UsageMetadata.CandTokens + thoughts,
 		CacheReadTokens: parsed.UsageMetadata.CachedTokens,
+		ReasoningTokens: thoughts,
 		Model:           model,
 		Provider:        providerName,
 	}, nil

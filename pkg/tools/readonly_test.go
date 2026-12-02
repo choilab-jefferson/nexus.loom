@@ -244,7 +244,6 @@ func TestRunReadonlyRefusesDangerousRepoConfig(t *testing.T) {
 		{"diff.evil.textconv", "cat"},
 		{"diff.evil.command", "cat"},
 		{"core.fsmonitor", "/bin/true"},
-		{"core.hooksPath", "/tmp"},
 		{"core.pager", "cat"},
 		{"include.path", "/etc/hostname"},
 		{"includeIf.gitdir:/x/.path", "/etc/hostname"},
@@ -269,6 +268,38 @@ func TestRunReadonlyRefusesDangerousRepoConfig(t *testing.T) {
 	}
 	if _, err := os.Stat("/tmp/pwned-canary"); err == nil {
 		t.Error("filter driver ran")
+	}
+}
+
+func TestRunReadonlyAllowsRepoHooksPath(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	cfg := roConfig(t, "git")
+	gitRepo(t, cfg.Workspace)
+	hooks := filepath.Join(cfg.Workspace, ".githooks")
+	if err := os.MkdirAll(hooks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	canary := filepath.Join(cfg.Workspace, "hook-ran")
+	hook := "#!/bin/sh\ntouch " + canary + "\n"
+	if err := os.WriteFile(filepath.Join(hooks, "post-checkout"), []byte(hook), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c := exec.Command("git", "config", "--local", "core.hooksPath", hooks)
+	c.Dir = cfg.Workspace
+	if out, err := c.CombinedOutput(); err != nil {
+		t.Fatalf("set core.hooksPath: %v %s", err, out)
+	}
+	res, err := Execute(context.Background(), "run_readonly", map[string]any{"argv": []string{"git", "status", "--porcelain"}}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError {
+		t.Fatalf("repo with core.hooksPath refused: %+v", res)
+	}
+	if _, err := os.Stat(canary); err == nil {
+		t.Error("repo hook ran")
 	}
 }
 
@@ -377,6 +408,7 @@ func TestRunReadonlyExcludesWritingTools(t *testing.T) {
 		"write_file":  {"path": "x.txt", "content": "x"},
 		"edit_file":   {"path": "x.txt", "target": "a", "replacement": "b"},
 		"run_command": {"argv": []string{"echo", "hi"}},
+		"run_script":  {"path": "s.sh", "content": "x", "interpreter": []string{"cat"}},
 		"job_start":   {"argv": []string{"echo", "hi"}},
 	} {
 		res, err := Execute(context.Background(), name, args, cfg)

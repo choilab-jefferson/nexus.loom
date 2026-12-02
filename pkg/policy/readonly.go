@@ -287,11 +287,12 @@ func GitGlobalArgs(execArgv []string) []string {
 // CheckGitConfigList inspects the output of `git config --list -z --no-includes`
 // and refuses repositories whose own config can make a read-only command execute
 // a program: filter.* (clean/smudge run on `status`/`diff`), diff.external and
-// diff.*.command|textconv, core.fsmonitor/hooksPath/pager/sshCommand/askPass,
+// diff.*.command|textconv, core.fsmonitor/pager/sshCommand/askPass,
 // gpg program settings, core.worktree, core.bare=true, extensions.worktreeConfig and any include/includeIf (which could pull in the rest).
 // Aliases are not refused: git never lets an alias shadow a builtin, and every
 // allowed subcommand is a builtin. Pager settings are inert (stdout is a pipe,
-// GIT_PAGER=cat).
+// GIT_PAGER=cat). core.hooksPath is accepted: loom forces it to /dev/null via
+// GIT_CONFIG_* (command scope beats repo config) and no allowed subcommand runs hooks.
 func CheckGitConfigList(out string) error {
 	for _, rec := range strings.Split(out, "\x00") {
 		key, val, _ := strings.Cut(rec, "\n")
@@ -312,7 +313,7 @@ func dangerousGitConfigKey(k, v string) string {
 		return "external diff"
 	case strings.HasPrefix(k, "diff.") && (strings.HasSuffix(k, ".command") || strings.HasSuffix(k, ".textconv")):
 		return "diff driver"
-	case k == "core.fsmonitor", k == "core.hookspath", k == "core.pager", k == "core.sshcommand", k == "core.askpass", k == "core.editor":
+	case k == "core.fsmonitor", k == "core.pager", k == "core.sshcommand", k == "core.askpass", k == "core.editor":
 		return "program setting"
 	case k == "gpg.program" || (strings.HasPrefix(k, "gpg.") && strings.HasSuffix(k, ".program")):
 		return "gpg program"

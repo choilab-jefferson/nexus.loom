@@ -94,10 +94,30 @@ type TaskConstraints struct {
 	// MaxConsecutiveToolErrors ends the run with status tool_error_strikes when consecutive
 	// tool errors reach N (nil or 0 = unlimited, the default).
 	MaxConsecutiveToolErrors *int `json:"max_consecutive_tool_errors,omitempty"`
+	// MaxRepeatCalls ends the run with status repeated_call when N consecutive tool calls
+	// share the same tool name and arguments, whether they succeed or fail (nil or 0 = off,
+	// the default). A call with different arguments resets the count.
+	MaxRepeatCalls *int `json:"max_repeat_calls,omitempty"`
 	// ReadGlobs / WriteGlobs confine the file tools (empty = "**"). A miss is the recoverable
 	// path_not_allowed observation. They do NOT confine run_command children.
 	ReadGlobs  []string `json:"read_globs,omitempty"`
 	WriteGlobs []string `json:"write_globs,omitempty"`
+	// OutputSchema (JSON Schema, supported subset: pkg/jsonschema) makes the final answer
+	// validate or the run end task_failure/output_schema_invalid. Unset = no validation.
+	OutputSchema json.RawMessage `json:"output_schema,omitempty"`
+	// OutputSchemaRetries bounds corrective retries after an invalid final answer
+	// (nil = DefaultOutputSchemaRetries; 0 = none).
+	OutputSchemaRetries *int `json:"output_schema_retries,omitempty"`
+	// MaxTextToolCallNudges bounds how often a response with no native tool calls whose content
+	// is a tool call written as text (for an offered tool) is bounced back to the model instead
+	// of being accepted as the final answer (nil = DefaultTextToolCallNudges; 0 = off). Never on
+	// the last turn: there is no turn left to retry.
+	MaxTextToolCallNudges *int `json:"max_text_tool_call_nudges,omitempty"`
+	// MaxOutputTruncations bounds how often a response cut off at max_output_tokens is recovered
+	// (the truncated text is kept, its tool calls are never executed, and the model is told to
+	// write in smaller pieces) before the run ends with status max_tokens (nil =
+	// DefaultOutputTruncations; 0 = end on the first truncation). Never on the last turn.
+	MaxOutputTruncations *int `json:"max_output_truncations,omitempty"`
 }
 
 // TaskSpec represents a Loom v5.1 §5.2 task specification.
@@ -123,6 +143,10 @@ type TaskSpec struct {
 	// ContextPack is a text file (IKB context-pack; "-" = stdin) appended to the frozen
 	// prefix (RepoSummary) so it sits on the cache breakpoint; --context-pack overrides.
 	ContextPack string `json:"context_pack,omitempty"`
+	// OnCompactCmd is a command line (split on whitespace, no shell) run after every
+	// compaction that folds messages; its stdout is re-injected as one user message.
+	// It runs through run_command, so allow_commands and the policy gate it.
+	OnCompactCmd string `json:"on_compact_cmd,omitempty"`
 }
 
 // LoadTaskFile parses a task.json file while ignoring unknown fields (§5.3).
@@ -205,6 +229,10 @@ type Usage struct {
 	// Cache tokens, cumulative; omitted when no provider reported them.
 	CacheCreationTokens int `json:"cache_creation_tokens,omitempty"`
 	CacheReadTokens     int `json:"cache_read_tokens,omitempty"`
+	// ReasoningTokens is the reasoning subset reported by OpenAI-compatible
+	// providers and Gemini. Informational only: providers guarantee it is already
+	// inside CompletionTokens and it is never added to TotalTokens.
+	ReasoningTokens int `json:"reasoning_tokens,omitempty"`
 }
 
 // Checkpoint is the resumable loop state written after every completed turn.
@@ -285,13 +313,19 @@ func newRunID() string {
 // Set constraints.max_consecutive_tool_errors / --max-consecutive-tool-errors N to enable a cap.
 const MaxToolStrikes = 0
 
+// MinRepeatCalls is the smallest effective --max-repeat-calls limit: 1 clamps to 2, so the
+// model always sees the in-band warning and gets one more attempt before the run ends.
+const MinRepeatCalls = 2
+
 // DefaultTurnWarning is the default number of remaining turns at which a turn-cap
 // warning notice is appended to the conversation context.
 const DefaultTurnWarning = 5
 
 const defaultSystemPrompt = `You are Loom, the Nexus bounded single-agent leaf execution harness.
 Operate strictly within the workspace policy. Use built-in tools to inspect, edit, and verify code.
-If a task exceeds local capability or permissions, call the escalate tool.`
+If a task exceeds local capability or permissions, call the escalate tool.
+You may issue several tool calls in one turn: batch independent reads (several read_file calls) together instead of one per turn.
+There is no shell: commands are argv lists (no pipes, ;, &&, sh -c, bash, python -c). Put multi-step or throwaway logic in run_script with a workspace-relative path; helper scripts go in .loom/tmp/ and are removed automatically.`
 
 // wireHash hashes the bytes providers actually send: the rendered system block plus the live
 // exposed tool schemas (re-read each call, so schema drift mid-run is detected).
@@ -312,7 +346,7 @@ var countedRefusals = map[string]bool{
 
 // commandTools run allowlisted commands (job_* manage what job_start started); none can
 // succeed while the effective allow_commands list is empty.
-var commandTools = map[string]bool{"run_command": true, "job_start": true, "job_status": true,
+var commandTools = map[string]bool{"run_command": true, "run_script": true, "job_start": true, "job_status": true,
 	"job_log": true, "job_wait": true, "job_kill": true}
 
 // exposedTools resolves the tool names offered to the model: constraints.tools (or every
@@ -354,13 +388,16 @@ func RunTaskWithOptions(ctx context.Context, spec TaskSpec, pol *policy.PolicyCo
 		st.usage = opts.Resume.Usage
 		st.baseline = opts.Resume.Baseline
 	}
-	exclude := loomOwnedExcluder(opts.TracePath)
+	exclude := ownedExcluder(pol, opts.TracePath)
 	if st.baseline == nil && pol != nil {
 		// Fresh run, or resume from an old checkpoint without a baseline (snapshot at resume time).
 		st.baseline = TakeSnapshot(pol.Workspace, exclude)
 	}
 	res := runTask(ctx, spec, pol, prov, traceWriter, st)
 	tools.KillAttachedJobs() // non-detached background jobs die with the run
+	if pol != nil && !scratchResumable(res.Status) {
+		removeScratch(pol.Workspace)
+	}
 	res.SchemaVersion = SchemaVersion
 	if res.Escalation != nil {
 		res.Escalation.SchemaVersion = SchemaVersion
@@ -444,6 +481,11 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 		}
 	}
 
+	outCheck, ocErr := newOutputChecker(spec.Constraints)
+	if ocErr != nil {
+		return TaskResult{ExitCode: policy.ExitHarnessErr, Status: "harness_error", Output: ocErr.Error()}
+	}
+
 	maxTurns := spec.Constraints.MaxTurns
 	if maxTurns <= 0 {
 		maxTurns = 8
@@ -477,6 +519,16 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 	for _, n := range exposed {
 		exposedSet[n] = true
 	}
+	maxTextNudges := DefaultTextToolCallNudges
+	if spec.Constraints.MaxTextToolCallNudges != nil {
+		maxTextNudges = max(0, *spec.Constraints.MaxTextToolCallNudges)
+	}
+	textNudges := 0
+	maxTruncations := DefaultOutputTruncations
+	if spec.Constraints.MaxOutputTruncations != nil {
+		maxTruncations = max(0, *spec.Constraints.MaxOutputTruncations)
+	}
+	truncations := 0
 	disallowed := make(map[string]int)
 	disallowLimit := spec.Constraints.MaxDisallowedToolRequests
 
@@ -499,6 +551,17 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 		"budgets":            budgets.TraceMap(),
 	})
 
+	provName := st.opts.ProviderName
+	if id, ok := prov.(providers.Identity); ok && provName == "" {
+		provName = id.ProviderName()
+	}
+	ctx = providers.WithRetryObserver(ctx, provName, func(e providers.RetryEvent) {
+		_ = traceWriter.Emit(map[string]any{
+			"t": "provider_retry", "provider": e.Provider, "status": e.Status,
+			"attempt": e.Attempt, "wait_s": e.Wait.Seconds(), "retry_after": e.RetryAfter,
+		})
+	})
+
 	for _, name := range spec.Constraints.PassEnv {
 		if policy.IsSecretEnvName(name) {
 			_ = traceWriter.Emit(map[string]any{"t": "env_secret_passed", "run_id": st.runID, "name": name})
@@ -506,6 +569,9 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 	}
 
 	initialPrompt := buildInitialUserPrompt(spec)
+	if outCheck != nil {
+		initialPrompt += outCheck.promptNote()
+	}
 	var msgs []compact.Message
 	if st.opts.Context != nil {
 		msgs = append(msgs, st.opts.Context.Messages...)
@@ -522,6 +588,8 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 	toolStrikes := 0
 	lastFailKey := ""
 	repeatFailCount := 0
+	lastCallKey := ""
+	repeatCallCount := 0
 
 	startTurn := 1
 	if cp := st.opts.Resume; cp != nil {
@@ -539,6 +607,30 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 	maxToolErrors := MaxToolStrikes
 	if spec.Constraints.MaxConsecutiveToolErrors != nil {
 		maxToolErrors = *spec.Constraints.MaxConsecutiveToolErrors
+	}
+	maxRepeatCalls := 0
+	if spec.Constraints.MaxRepeatCalls != nil {
+		maxRepeatCalls = *spec.Constraints.MaxRepeatCalls
+	}
+	if maxRepeatCalls > 0 && maxRepeatCalls < MinRepeatCalls {
+		// N=1 would end the run on the first call with no warning; the model always gets one
+		// warned repeat before the guard stops it.
+		maxRepeatCalls = MinRepeatCalls
+	}
+	repeatCallResult := func(turn int, name, argsHash string) TaskResult {
+		_ = traceWriter.Emit(map[string]any{
+			"t": "repeated_call", "turn": turn, "name": name,
+			"args_hash": argsHash, "count": repeatCallCount, "limit": maxRepeatCalls,
+		})
+		st.reason = "repeated_call"
+		return TaskResult{
+			ExitCode:    policy.ExitTaskFail,
+			Status:      "repeated_call",
+			Output:      fmt.Sprintf("%d consecutive identical %s calls (limit %d)", repeatCallCount, name, maxRepeatCalls),
+			Turns:       turn,
+			PrefixHash:  frozenHash,
+			Compactions: compactions,
+		}
 	}
 	warnWindow := DefaultTurnWarning
 	if spec.Constraints.TurnWarning != nil {
@@ -630,6 +722,7 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 				"reason":        "threshold",
 				"tokens_before": cStats.TokensBefore,
 				"tokens_after":  cStats.TokensAfter,
+				"target_tokens": compact.TargetTokensFor(maxContextTokens),
 				"folded":        cStats.FoldedCount,
 			})
 		}
@@ -662,6 +755,10 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 			}
 		}
 
+		if cStats.Compacted {
+			msgs = reinjectAfterCompaction(ctx, spec, pol, traceWriter, msgs, turn)
+		}
+
 		_ = traceWriter.Emit(map[string]any{
 			"t":                                "turn_start",
 			"turn":                             turn,
@@ -688,6 +785,7 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 			})
 			if oStats.Compacted {
 				compactions += oStats.FoldedCount
+				msgs = reinjectAfterCompaction(ctx, spec, pol, traceWriter, msgs, turn)
 			}
 			lastProviderPromptTokens = 0
 			_ = traceWriter.Emit(map[string]any{
@@ -695,6 +793,7 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 				"reason":        "overflow",
 				"tokens_before": oStats.TokensBefore,
 				"tokens_after":  oStats.TokensAfter,
+				"target_tokens": compact.TargetTokensFor(maxContextTokens),
 				"folded":        oStats.FoldedCount,
 			})
 			resp, err = prov.Chat(ctx, prefix, msgs, maxOutput)
@@ -780,6 +879,7 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 		st.usage.TotalTokens = st.usage.PromptTokens + st.usage.CompletionTokens
 		st.usage.CacheCreationTokens += resp.CacheCreationTokens
 		st.usage.CacheReadTokens += resp.CacheReadTokens
+		st.usage.ReasoningTokens += resp.ReasoningTokens
 		if resp.PromptTokens > 0 {
 			lastProviderPromptTokens = resp.PromptTokens
 			lastProviderMsgLen = len(msgs)
@@ -806,6 +906,9 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 		}
 		if resp.CacheReadTokens > 0 {
 			stopEv["cache_read_tokens"] = resp.CacheReadTokens
+		}
+		if resp.ReasoningTokens > 0 {
+			stopEv["reasoning_tokens"] = resp.ReasoningTokens
 		}
 		_ = traceWriter.Emit(stopEv)
 		if maxTotal > 0 && st.usage.TotalTokens > maxTotal {
@@ -866,6 +969,22 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 				Compactions: compactions,
 			}
 		case providers.StopMaxTokens:
+			// Recoverable (bounded): keep the truncated text without its (dropped) tool calls, tell
+			// the model, and run another turn. The truncated turn's usage is already counted above.
+			if truncations < maxTruncations && turn < maxTurns {
+				truncations++
+				_ = traceWriter.Emit(outputTruncatedEvent(turn, truncations, maxTruncations, maxOutput))
+				text := resp.Content
+				if strings.TrimSpace(text) == "" {
+					text = truncatedPlaceholder
+				} else {
+					lastAssistantText = text
+					lastAssistantTurn = turn
+				}
+				msgs = appendPlain(msgs, compact.Message{Role: "assistant", Content: text})
+				msgs = appendPlain(msgs, compact.Message{Role: "user", Content: truncationNotice(maxOutput)})
+				continue
+			}
 			return TaskResult{
 				ExitCode:    policy.ExitTaskFail,
 				Status:      "max_tokens",
@@ -896,10 +1015,46 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 		})
 
 		if len(resp.ToolCalls) == 0 {
+			// A tool call written as text is not a final answer: nudge (bounded), before any
+			// output-schema validation. After the limit the text is accepted as before.
+			if textNudges < maxTextNudges && turn < maxTurns {
+				if names := detectTextToolCall(resp.Content, exposedSet); names != nil {
+					textNudges++
+					_ = traceWriter.Emit(textToolCallEvent(turn, names, textNudges, maxTextNudges))
+					msgs = appendPlain(msgs, compact.Message{Role: "user", Content: textToolCallNotice})
+					continue
+				}
+			}
+			finalOutput := resp.Content
+			if outCheck != nil {
+				validated, vErr := outCheck.check(resp.Content)
+				ev := map[string]any{"t": "output_validation", "turn": turn, "attempt": outCheck.attempt(), "ok": vErr == nil}
+				if vErr != nil {
+					ev["error"] = vErr.Error()
+					ev["will_retry"] = !outCheck.exhausted()
+				}
+				_ = traceWriter.Emit(ev)
+				if vErr != nil {
+					if outCheck.exhausted() {
+						return TaskResult{
+							ExitCode:    policy.ExitTaskFail,
+							Status:      "output_schema_invalid",
+							Output:      fmt.Sprintf("final answer failed output_schema validation after %d attempts: %v", outCheck.failed, vErr),
+							LastError:   vErr.Error(),
+							Turns:       turn,
+							PrefixHash:  frozenHash,
+							Compactions: compactions,
+						}
+					}
+					msgs = appendPlain(msgs, compact.Message{Role: "user", Content: retryNotice(vErr)})
+					continue
+				}
+				finalOutput = validated
+			}
 			return TaskResult{
 				ExitCode:    policy.ExitOK,
 				Status:      "success",
-				Output:      resp.Content,
+				Output:      finalOutput,
 				Turns:       turn,
 				PrefixHash:  frozenHash,
 				Compactions: compactions,
@@ -917,12 +1072,23 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 				"kind":      "builtin",
 				"args_hash": argsHash,
 			}
-			if tc.Name == "run_command" || tc.Name == "job_start" || tc.Name == "run_readonly" {
-				if argv, ok := trace.RedactArgv(tc.Arguments); ok {
+			if tc.Name == "run_command" || tc.Name == "job_start" || tc.Name == "run_readonly" || tc.Name == "run_script" {
+				traced := tc.Arguments
+				if tc.Name == "run_script" {
+					traced = map[string]any{"argv": tools.ScriptArgv(tc.Arguments)}
+				}
+				if argv, ok := trace.RedactArgv(traced); ok {
 					callEv["argv"] = argv
 				}
 			}
 			_ = traceWriter.Emit(callEv)
+			callKey := tc.Name + "\x00" + argsHash
+			if callKey == lastCallKey {
+				repeatCallCount++
+			} else {
+				lastCallKey = callKey
+				repeatCallCount = 1
+			}
 
 			// §6.1: If a tool failed with tool_unavailable >= 2 times consecutively, short-circuit
 			if disabledTools[tc.Name] >= 2 {
@@ -945,6 +1111,9 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 					ToolCallID: tc.ID,
 					Content:    unavailMsg,
 				})
+				if maxRepeatCalls > 0 && repeatCallCount >= maxRepeatCalls {
+					return repeatCallResult(turn, tc.Name, argsHash)
+				}
 				continue
 			}
 
@@ -1060,6 +1229,9 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 			if res.IsError && maxToolErrors > 1 && toolStrikes == maxToolErrors-1 {
 				toolContent += fmt.Sprintf("\n[loom: %d consecutive tool errors; the run ends at %d. A successful tool call resets the count.]", toolStrikes, maxToolErrors)
 			}
+			if maxRepeatCalls > 1 && repeatCallCount == maxRepeatCalls-1 {
+				toolContent += fmt.Sprintf("\n[loom: this exact call was made %d times in a row; the run ends at %d identical calls. Change the arguments or approach.]", repeatCallCount, maxRepeatCalls)
+			}
 
 			msgs = append(msgs, compact.Message{
 				Role:       "tool",
@@ -1068,6 +1240,9 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 				ToolCallID: tc.ID,
 				Content:    toolContent,
 			})
+			if maxRepeatCalls > 0 && repeatCallCount >= maxRepeatCalls {
+				return repeatCallResult(turn, tc.Name, argsHash)
+			}
 			if countedRefusals[res.ViolationKind] {
 				disallowed[tc.Name]++
 				if disallowLimit != nil && disallowed[tc.Name] > *disallowLimit {

@@ -105,3 +105,36 @@ func TestToolResultCapFlagsAndPolicy(t *testing.T) {
 		t.Errorf("tiny cap must clamp to %d, got %d", policy.MinToolResultBytes, pol.MaxOutputBytes)
 	}
 }
+
+func TestMaxRepeatCallsFlag(t *testing.T) {
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	bf := addBudgetFlags(fs)
+	if err := fs.Parse([]string{"--max-repeat-calls", "5"}); err != nil {
+		t.Fatal(err)
+	}
+	spec := engine.TaskSpec{}
+	bf.apply(&spec)
+	if spec.Constraints.MaxRepeatCalls == nil || *spec.Constraints.MaxRepeatCalls != 5 {
+		t.Fatalf("MaxRepeatCalls = %v, want 5", spec.Constraints.MaxRepeatCalls)
+	}
+	// Unset flag leaves the spec value alone.
+	fs = flag.NewFlagSet("t", flag.ContinueOnError)
+	bf = addBudgetFlags(fs)
+	_ = fs.Parse(nil)
+	n := 7
+	spec = engine.TaskSpec{}
+	spec.Constraints.MaxRepeatCalls = &n
+	bf.apply(&spec)
+	if *spec.Constraints.MaxRepeatCalls != 7 {
+		t.Fatalf("unset flag changed spec: %d", *spec.Constraints.MaxRepeatCalls)
+	}
+	if _, ok := capabilitiesMap()["repeat_call_guard"].(map[string]any); !ok {
+		t.Fatal("capabilities lacks repeat_call_guard")
+	}
+	if _, ok := capabilitiesMap()["text_tool_call_nudge"].(map[string]any); !ok {
+		t.Fatal("capabilities lacks text_tool_call_nudge")
+	}
+	if _, ok := capabilitiesMap()["output_truncation_recovery"].(map[string]any); !ok {
+		t.Fatal("capabilities lacks output_truncation_recovery")
+	}
+}

@@ -58,6 +58,13 @@ type ToolSchema struct {
 	Parameters  map[string]any `json:"parameters"`
 }
 
+// maxThenRead caps the files appended by then_read plus then_read_stdout_last_line.
+const maxThenRead = 8
+
+var thenReadSchema = map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "workspace paths read with read_file after the command exits (max 8)"}
+
+var thenReadLastLineSchema = map[string]any{"type": "boolean", "description": "also read the workspace path printed on the last non-empty output line"}
+
 // BuiltinSchemas returns the deterministically sorted built-in tool schemas.
 func BuiltinSchemas() []ToolSchema {
 	schemas := []ToolSchema{
@@ -125,14 +132,33 @@ func BuiltinSchemas() []ToolSchema {
 		},
 		{
 			Name:        "run_command",
-			Description: "Execute an allowlisted command argv directly without a shell.",
+			Description: "Execute an allowlisted command argv without a shell; to compute and read the next input in one call, print its workspace path last and set then_read_stdout_last_line.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"argv":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"timeout_s": map[string]any{"type": "integer"},
+					"argv":                       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"then_read":                  thenReadSchema,
+					"then_read_stdout_last_line": thenReadLastLineSchema,
+					"timeout_s":                  map[string]any{"type": "integer"},
 				},
 				"required": []string{"argv"},
+			},
+		},
+		{
+			Name:        "run_script",
+			Description: "Write a script and run it with an allowlisted interpreter in one call; for dependent steps, print the next input's workspace path (not a hash) last and set then_read_stdout_last_line.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"args":                       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"content":                    map[string]any{"type": "string"},
+					"interpreter":                map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": `non-shell allowlisted interpreter argv, e.g. ["python3"]; shells such as bash/sh are refused`},
+					"path":                       map[string]any{"type": "string", "description": "workspace-relative, e.g. .loom/tmp/step.py; paths outside the workspace such as /tmp are refused"},
+					"then_read":                  thenReadSchema,
+					"then_read_stdout_last_line": thenReadLastLineSchema,
+					"timeout_s":                  map[string]any{"type": "integer"},
+				},
+				"required": []string{"path", "content", "interpreter"},
 			},
 		},
 		{
@@ -323,10 +349,11 @@ func Execute(ctx context.Context, name string, args map[string]any, cfg *policy.
 		rawOut string
 		err    error
 		meta   *runMeta
+		vkind  string // recoverable violation seen by a then_read file (the command itself ran)
 	)
 	if len(cfg.ReadonlyCommands) > 0 {
 		switch name {
-		case "write_file", "edit_file", "run_command", "job_start":
+		case "write_file", "edit_file", "run_command", "run_script", "job_start":
 			err = &policy.ViolationError{Reason: fmt.Sprintf("%s is disabled in a task that enables run_readonly (read-only tasks cannot write or run commands)", name), Kind: policy.KindAllowlist}
 			return clampResult(fmt.Sprintf("error: %v", err), true, cfg.MaxOutputBytes).withViolation(policy.KindAllowlist), nil
 		}
@@ -343,7 +370,9 @@ func Execute(ctx context.Context, name string, args map[string]any, cfg *policy.
 	case "write_file":
 		rawOut, err = execWriteFile(args, cfg)
 	case "run_command":
-		rawOut, meta, err = execRunCommand(ctx, args, cfg)
+		rawOut, meta, vkind, err = execRunCommandThenRead(ctx, args, cfg)
+	case "run_script":
+		rawOut, meta, vkind, err = execRunScript(ctx, args, cfg)
 	case "run_readonly":
 		rawOut, meta, err = execReadonly(ctx, args, cfg)
 	case "job_start":
@@ -392,6 +421,7 @@ func Execute(ctx context.Context, name string, args map[string]any, cfg *policy.
 		res.TimedOut = meta.timedOut
 		res.Truncated = res.Truncated || meta.truncated
 	}
+	res.ViolationKind = vkind
 	return res, nil
 }
 
@@ -657,7 +687,7 @@ func execWriteFile(args map[string]any, cfg *policy.PolicyConfig) (string, error
 	content := getString(args, "content")
 	resolved, err := policy.ResolveScopedPath(cfg.Workspace, relPath, true, cfg)
 	if err != nil {
-		return "", err
+		return "", withScratchHint(err)
 	}
 	if err := os.MkdirAll(filepath.Dir(resolved), 0o755); err != nil {
 		return "", err
@@ -867,6 +897,123 @@ func execRunCommand(ctx context.Context, args map[string]any, cfg *policy.Policy
 	return runChild(ctx, resolved, argv, wsReal, env, timeoutSec, maxRunOutput)
 }
 
+// execRunCommandThenRead is run_command plus the optional then_read section.
+func execRunCommandThenRead(ctx context.Context, args map[string]any, cfg *policy.PolicyConfig) (string, *runMeta, string, error) {
+	out, meta, err := execRunCommand(ctx, args, cfg)
+	if err != nil {
+		return "", nil, "", err
+	}
+	section, vkind, err := thenReadSection(out, args, cfg)
+	if err != nil {
+		return "", nil, "", err
+	}
+	return out + section, meta, vkind, nil
+}
+
+// scratchHint is appended to a recoverable path_escape refusal of a write (write_file, run_script).
+const scratchHint = "; use a workspace path such as .loom/tmp/<name>"
+
+// withScratchHint adds scratchHint to a recoverable path_escape violation; any other error is returned as is
+// (a PHI-mode escape is fatal, not recoverable, and gets no hint).
+func withScratchHint(err error) error {
+	var v *policy.ViolationError
+	if errors.As(err, &v) && v.Kind == policy.KindPathEscape {
+		return &policy.ViolationError{Reason: v.Reason + scratchHint, Kind: v.Kind}
+	}
+	return err
+}
+
+// ScriptArgv is the argv run_script executes: interpreter, script path, then args.
+func ScriptArgv(args map[string]any) []string {
+	argv := append([]string{}, getStringSlice(args, "interpreter")...)
+	argv = append(argv, getString(args, "path"))
+	return append(argv, getStringSlice(args, "args")...)
+}
+
+// execRunScript writes content to path exactly as write_file does, then runs
+// interpreter + [path] + args exactly as run_command does. The argv is validated
+// before anything is written, and a failed write runs nothing.
+func execRunScript(ctx context.Context, args map[string]any, cfg *policy.PolicyConfig) (string, *runMeta, string, error) {
+	path := getString(args, "path")
+	if len(getStringSlice(args, "interpreter")) == 0 || path == "" || strings.HasPrefix(path, "-") {
+		return "", nil, "", &policy.ViolationError{Reason: `run_script needs interpreter, a file path not starting with "-", and content: {"path":"scripts/x.py","content":"...","interpreter":["python3"]}`, Kind: policy.KindMalformed}
+	}
+	argv := ScriptArgv(args)
+	if err := policy.ValidateCommandArgv(argv, cfg); err != nil {
+		return "", nil, "", err
+	}
+	wrote, err := execWriteFile(map[string]any{"path": path, "content": getString(args, "content")}, cfg)
+	if err != nil {
+		return "", nil, "", err
+	}
+	out, meta, err := execRunCommand(ctx, map[string]any{"argv": argv, "timeout_s": args["timeout_s"]}, cfg)
+	if err != nil {
+		return "", nil, "", err
+	}
+	section, vkind, err := thenReadSection(out, args, cfg)
+	if err != nil {
+		return "", nil, "", err
+	}
+	return wrote + "\n" + out + section, meta, vkind, nil
+}
+
+// thenReadSection reads the files named by then_read and then_read_stdout_last_line through
+// read_file (same confinement, deny globs, caps and PHI rules) and returns them under
+// `--- then_read <path> ---` headers. A refused or missing file contributes read_file's error
+// text; only a fatal violation (PHI mode) is returned as err. vkind is the first recoverable
+// violation kind seen, so the trace records the refusal. At most maxThenRead files are read.
+func thenReadSection(cmdOut string, args map[string]any, cfg *policy.PolicyConfig) (section, vkind string, err error) {
+	paths := getStringSlice(args, "then_read")
+	if getBool(args, "then_read_stdout_last_line") {
+		paths = append(paths, lastOutputLine(cmdOut))
+	}
+	if len(paths) == 0 {
+		return "", "", nil
+	}
+	var b strings.Builder
+	for i, p := range paths {
+		if i >= maxThenRead {
+			fmt.Fprintf(&b, "\n--- then_read: %d more path(s) not read (limit %d) ---", len(paths)-i, maxThenRead)
+			break
+		}
+		fmt.Fprintf(&b, "\n--- then_read %s ---\n", p)
+		if p == "" {
+			b.WriteString("error: the command printed no output line to use as a path")
+			continue
+		}
+		content, rerr := execReadFile(map[string]any{"path": p}, cfg)
+		if rerr == nil {
+			b.WriteString(content)
+			continue
+		}
+		if kind, ok := policy.ViolationKindOf(rerr); ok {
+			if !kind.Recoverable() {
+				return "", "", rerr
+			}
+			if vkind == "" {
+				vkind = kind.String()
+			}
+		}
+		fmt.Fprintf(&b, "error: %v", rerr)
+	}
+	return b.String(), vkind, nil
+}
+
+// lastOutputLine is the last non-empty line of a command's output, without the
+// trailing [exit_error: ...] note runChild adds for a failed command.
+func lastOutputLine(out string) string {
+	if i := strings.LastIndex(out, "\n[exit_error: "); i >= 0 {
+		out = out[:i]
+	}
+	lines := strings.Split(out, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if l := strings.TrimSpace(lines[i]); l != "" {
+			return l
+		}
+	}
+	return ""
+}
+
 // runChild execs resolved with argv (argv[0] kept as the caller's name), cwd dir
 // and exactly env, under a timeout, killing the whole process group on timeout
 // or return. Output (stdout+stderr) is capped at maxBytes, head + tail kept.
@@ -934,6 +1081,11 @@ func getString(args map[string]any, key string) string {
 		return s
 	}
 	return fmt.Sprintf("%v", v)
+}
+
+func getBool(args map[string]any, key string) bool {
+	b, _ := args[key].(bool)
+	return b
 }
 
 func getInt(args map[string]any, key string, def int) int {

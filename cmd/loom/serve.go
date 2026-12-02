@@ -32,7 +32,7 @@ import (
 
 // Kinds handled / emitted in loop mode (advertised by `capabilities --json`).
 var (
-	loopKindsIn  = []string{"loom.task", "loom.prompt", "loom.inject", "loom.extract", "loom.stop", "loom.resume"}
+	loopKindsIn  = []string{"loom.task", "loom.prompt", "dm", "loom.inject", "loom.extract", "loom.stop", "loom.resume"}
 	loopKindsOut = []string{"loom.result", "loom.extracted", "loom.state", "job"}
 )
 
@@ -57,6 +57,9 @@ type serveConfig struct {
 	IdleTimeout      time.Duration // --idle-timeout (0 = never)
 	OnJobExit        string        // "notify" (default) or "turn"
 	ReportTo         string        // target for events outside a request (default: last requester)
+	ReplyTo          string        // when set, every reply goes here, overriding the sender / meta.reply_to
+	ContextIn        string        // loom.context.v1 file that seeds the session when no state file exists yet
+	ContextPack      string        // context-pack text file appended to the cached prefix of every fresh turn
 	Poll             time.Duration // inbox poll interval (default 1s)
 	JobPoll          time.Duration // job watcher interval (default 250ms)
 	TraceDir         string
@@ -78,6 +81,7 @@ type server struct {
 	wallAt time.Time // zero = no wall budget
 
 	ctxPath string
+	pack    string
 	ctx     *engine.Context // persistent conversation, nil until the first turn or inject
 
 	mu         sync.Mutex // guards peer, pendingJobs, jobSeen
@@ -138,6 +142,10 @@ func (s *server) emit(target, kind, body string, data any, corr string, extraMet
 	if target == "" {
 		return ""
 	}
+	if strings.EqualFold(target, filebus.Broadcast) { // a reply goes to one target only (direct check, as nexus.lite)
+		s.logf("send %s refused: broadcast target", kind)
+		return ""
+	}
 	meta := map[string]any{"origin": "loom"}
 	if corr != "" {
 		meta["corr"] = corr
@@ -164,15 +172,25 @@ func (s *server) emitState(target, state, reason string) {
 // controlError reports a failed control message as loom.result harness_error with a reason. It never ends the loop:
 // the caller acks the message and keeps serving (only startup/config errors exit 2).
 func (s *server) controlError(m filebus.Message, reason string) {
-	s.emit(replyTarget(m), "loom.result", reason, map[string]any{"request": m.ID, "status": "harness_error",
+	s.emit(s.reply(m), "loom.result", reason, map[string]any{"request": m.ID, "status": "harness_error",
 		"exit_code": policy.ExitHarnessErr, "turns": 0, "usage": engine.Usage{}, "reason": reason}, m.ID, taskMeta(m))
 }
 
+// replyTarget is where a reply to m goes: meta.reply_to if it is a valid single bus target, else the sender.
+// An invalid reply_to (not a bus name) or the broadcast target ALL falls back to the sender, as in nexus.lite.
 func replyTarget(m filebus.Message) string {
-	if t := m.MetaString("reply_to"); t != "" {
+	if t := m.MetaString("reply_to"); filebus.ValidName(t) == nil && !strings.EqualFold(t, filebus.Broadcast) {
 		return t
 	}
 	return m.Sender
+}
+
+// reply is where a reply to m goes: --reply-to when configured, else replyTarget(m).
+func (s *server) reply(m filebus.Message) string {
+	if s.cfg.ReplyTo != "" {
+		return s.cfg.ReplyTo
+	}
+	return replyTarget(m)
 }
 
 func taskMeta(m filebus.Message) map[string]any {
@@ -214,6 +232,21 @@ func serveLoop(ctx context.Context, cfg serveConfig) int {
 			return fail("--report-to: %v", err)
 		}
 	}
+	if cfg.ReplyTo != "" {
+		if err := filebus.ValidName(cfg.ReplyTo); err != nil || strings.EqualFold(cfg.ReplyTo, filebus.Broadcast) {
+			return fail("--reply-to must be a single valid bus name, not ALL")
+		}
+	}
+	if cfg.ContextIn == "-" || cfg.ContextPack == "-" {
+		return fail("--context-in and --context-pack read files in serve mode, not stdin")
+	}
+	if cfg.ContextPack != "" {
+		pack, err := loadContextPack(cfg.ContextPack)
+		if err != nil {
+			return fail("%v", err)
+		}
+		s.pack = pack
+	}
 	if fi, err := os.Stat(cfg.Workspace); err != nil || !fi.IsDir() {
 		return fail("invalid --workspace %q: not an accessible directory", cfg.Workspace)
 	}
@@ -247,12 +280,28 @@ func serveLoop(ctx context.Context, cfg serveConfig) int {
 			s.logf("context repair: %s", n)
 		}
 		s.ctx = c
+	} else if cfg.ContextIn != "" && errors.Is(err, os.ErrNotExist) {
+		c, lerr := loadContext(cfg.ContextIn)
+		if lerr != nil {
+			return fail("--context-in: %v", lerr)
+		}
+		if werr := os.MkdirAll(filepath.Dir(s.ctxPath), 0o700); werr != nil {
+			return fail("state dir: %v", werr)
+		}
+		if werr := writeContext(s.ctxPath, c); werr != nil {
+			return fail("%v", werr)
+		}
+		s.ctx = c
+		s.logf("seeded context from %s", cfg.ContextIn)
 	}
 	st, err := bus.ReadState(cfg.Name)
 	if err != nil {
 		return fail("%v", err)
 	}
 	s.peer = cfg.ReportTo
+	if s.peer == "" {
+		s.peer = cfg.ReplyTo
+	}
 	if s.peer == "" {
 		s.peer, _ = st["peer"].(string)
 	}
@@ -428,20 +477,20 @@ func (s *server) handle(ctx context.Context, m filebus.Message) (int, bool) {
 		return 0, false
 	}
 	switch m.Kind {
-	case "loom.task", "loom.prompt":
+	case "loom.task", "loom.prompt", "dm": // dm: plain nexus/lite `bus send`, the body is the prompt
 		return s.handleTask(ctx, m)
 	case "loom.inject":
-		s.setPeer(replyTarget(m))
+		s.setPeer(s.reply(m))
 		s.handleInject(m)
 		s.ack(m.ID)
 	case "loom.extract":
-		s.setPeer(replyTarget(m))
+		s.setPeer(s.reply(m))
 		s.handleExtract(m)
 		s.ack(m.ID)
 	case "loom.resume":
 		return s.handleResume(ctx, m)
 	case "loom.stop":
-		s.setPeer(replyTarget(m))
+		s.setPeer(s.reply(m))
 		s.ack(m.ID)
 		s.done[m.ID] = true
 		return s.finish("stopped", stopReasonOf(m), policy.ExitOK), true
@@ -473,14 +522,14 @@ func (s *server) handleTask(ctx context.Context, m filebus.Message) (int, bool) 
 	if strings.TrimSpace(d.Prompt) == "" {
 		body, err := s.bus.Body(m) // inline body, or the blob named by body_ref (> 256 KiB)
 		if err != nil {
-			s.setPeer(replyTarget(m))
+			s.setPeer(s.reply(m))
 			s.controlError(m, "task body: "+err.Error())
 			s.ack(m.ID)
 			return 0, false
 		}
 		d.Prompt = body
 	}
-	s.setPeer(replyTarget(m))
+	s.setPeer(s.reply(m))
 	if strings.TrimSpace(d.Prompt) == "" {
 		s.controlError(m, "empty task prompt")
 		s.ack(m.ID)
@@ -489,7 +538,7 @@ func (s *server) handleTask(ctx context.Context, m filebus.Message) (int, bool) 
 	if s.cfg.MaxUserTurns > 0 && s.turnsUsed >= s.cfg.MaxUserTurns {
 		return s.budgetExhausted("budget_exhausted"), true // the task stays unacked for a later loom
 	}
-	return s.runAndReply(ctx, m.ID, replyTarget(m), taskMeta(m), false, func(tc *turnCall) {
+	return s.runAndReply(ctx, m.ID, s.reply(m), taskMeta(m), false, func(tc *turnCall) {
 		tc.instruction = d.Prompt
 		tc.seedFiles = d.ContextFiles
 		tc.constraints = d.Constraints
@@ -609,6 +658,9 @@ func (s *server) runTurn(ctx context.Context, reqID string, tc *turnCall) engine
 			spec.RepoSummary = content
 		}
 	}
+	if tc.resume == nil && s.pack != "" {
+		spec.RepoSummary = strings.TrimSpace(spec.RepoSummary + "\n\n" + s.pack)
+	}
 	tctx := ctx
 	if !s.wallAt.IsZero() {
 		var cancel context.CancelFunc
@@ -681,7 +733,7 @@ func (s *server) recoverInflight(st map[string]any) {
 
 // handleResume continues the interrupted or paused turn from its checkpoint (`loom resume` semantics).
 func (s *server) handleResume(ctx context.Context, m filebus.Message) (int, bool) {
-	s.setPeer(replyTarget(m))
+	s.setPeer(s.reply(m))
 	var d struct {
 		Checkpoint string `json:"checkpoint"`
 	}
@@ -712,7 +764,7 @@ func (s *server) handleResume(ctx context.Context, m filebus.Message) (int, bool
 		return fail("bad checkpoint")
 	}
 	cf.Meta.Trace = trace
-	return s.runAndReply(ctx, m.ID, replyTarget(m), taskMeta(m), false, func(tc *turnCall) {
+	return s.runAndReply(ctx, m.ID, s.reply(m), taskMeta(m), false, func(tc *turnCall) {
 		tc.resume, tc.trace = &cf, trace
 	})
 }
@@ -783,7 +835,7 @@ func (s *server) handleExtract(m filebus.Message) {
 		What string `json:"what"`
 	}
 	_ = json.Unmarshal(m.Data, &d)
-	target := replyTarget(m)
+	target := s.reply(m)
 	var payload []byte
 	var schema string
 	switch d.What {
@@ -953,6 +1005,9 @@ func runServe(args []string) int {
 	idle := fs.Duration("idle-timeout", 0, "exit 0 after this long without a message (0 = never)")
 	onJobExit := fs.String("on-job-exit", "notify", "notify: emit a job message; turn: also start one synthetic user turn")
 	reportTo := fs.String("report-to", "", "target for events outside a request (default: the last requester)")
+	replyTo := fs.String("reply-to", "", "send every reply to this bus name, overriding the sender (for structured nexus senders such as uid/project/iid)")
+	ctxIn := fs.String("context-in", "", "seed the session from a loom.context.v1 file; used only when no state file exists yet")
+	ctxPack := fs.String("context-pack", "", "context-pack text file appended to the cached prefix of every fresh turn")
 	poll := fs.Duration("poll-interval", time.Second, "inbox poll interval (the wake-up layer makes it a fallback)")
 	traceDir := fs.String("trace-dir", "", "directory for per-turn traces and checkpoints (default <bus>/state/<name>.traces)")
 	notifyTCP := fs.String("notify-tcp", "", "advertise a loopback TCP wake-up endpoint host:port (loopback only)")
@@ -976,6 +1031,10 @@ func runServe(args []string) int {
 	base := engine.TaskSpec{SchemaVersion: 1, Agent: "worker",
 		Constraints: engine.TaskConstraints{MaxTurns: *maxAgentTurns, AllowCommands: parseAllowCmds(allowCmds)}}
 	bf.apply(&base)
+	if err := bf.applyOutputSchema(&base); err != nil {
+		fmt.Fprintf(os.Stderr, "loom serve error: %v\n", err)
+		return policy.ExitHarnessErr
+	}
 	capf.apply(&base)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -983,6 +1042,7 @@ func runServe(args []string) int {
 		BusDir: *busDir, Name: *name, Workspace: *workspace, ProviderName: *providerName, ModelName: *modelName,
 		PHI: *phiFlag, NoAgentsMD: *noAgentsMD, Base: base, MaxContextTokens: base.MaxContextTokens,
 		MaxUserTurns: *maxTurns, MaxWall: *maxWall, IdleTimeout: *idle, OnJobExit: *onJobExit, ReportTo: *reportTo,
+		ReplyTo: *replyTo, ContextIn: *ctxIn, ContextPack: *ctxPack,
 		Poll: *poll, TraceDir: *traceDir, NotifyTCP: *notifyTCP,
 	})
 }

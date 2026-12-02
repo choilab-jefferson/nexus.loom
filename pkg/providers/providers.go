@@ -102,10 +102,18 @@ type Response struct {
 	// Cache tokens (0 when the provider does not report them). Anthropic reports
 	// them separately from PromptTokens; OpenAI/Gemini cached tokens are a subset
 	// of PromptTokens.
-	CacheCreationTokens int    `json:"cache_creation_tokens,omitempty"`
-	CacheReadTokens     int    `json:"cache_read_tokens,omitempty"`
-	Model               string `json:"model"`
-	Provider            string `json:"provider"`
+	CacheCreationTokens int `json:"cache_creation_tokens,omitempty"`
+	CacheReadTokens     int `json:"cache_read_tokens,omitempty"`
+	// ReasoningTokens is the provider-reported reasoning subset of OutputTokens
+	// (OpenAI usage.completion_tokens_details.reasoning_tokens, Gemini
+	// usageMetadata.thoughtsTokenCount). It is recorded on its own and is NEVER
+	// added on top of OutputTokens by the engine. OpenAI already counts it inside
+	// completion_tokens; Gemini does not, so the Gemini provider folds it into
+	// OutputTokens itself. Anthropic reports no separate figure (thinking is
+	// billed and counted as output_tokens).
+	ReasoningTokens int    `json:"reasoning_tokens,omitempty"`
+	Model           string `json:"model"`
+	Provider        string `json:"provider"`
 }
 
 // Provider is the single-turn model inference interface for Loom v0.1.
@@ -164,14 +172,110 @@ var (
 	maxRetries             = 3
 	retryBaseDelay         = 500 * time.Millisecond
 	maxRetryDelay          = 60 * time.Second
+
+	// 429 without Retry-After: waits grow rateLimitBase, 2x, ... capped at
+	// rateLimitCap each, until the LOOM_RETRY_MAX_WAIT budget is spent.
+	rateLimitBase = 2 * time.Second
+	rateLimitCap  = 30 * time.Second
 )
 
+// defaultRetryMaxWait is the default total wait budget for 429 responses that
+// carry no Retry-After. With the default schedule it is spent as
+// 2+4+8+16+30+30 = 90s (6 retries).
+const defaultRetryMaxWait = 90 * time.Second
+
+// retryMaxWait returns the global 429 wait budget (see retryMaxWaitFor).
+func retryMaxWait() time.Duration { return retryMaxWaitFor("") }
+
+// retryMaxWaitFor returns the total 429 wait budget for provider:
+// LOOM_RETRY_MAX_WAIT_<PROVIDER> (name upper-cased, non-alphanumerics -> "_",
+// e.g. LOOM_RETRY_MAX_WAIT_XAI) when set and valid, else LOOM_RETRY_MAX_WAIT
+// (Go duration like "45s", or bare seconds), default 90s. 0 disables the long
+// schedule, so a 429 without Retry-After falls back to the short 5xx backoff.
+func retryMaxWaitFor(provider string) time.Duration {
+	if provider != "" {
+		suffix := strings.Map(func(r rune) rune {
+			if r >= 'a' && r <= 'z' {
+				return r - 32
+			}
+			if r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
+				return r
+			}
+			return '_'
+		}, provider)
+		if d, ok := parseWait(os.Getenv("LOOM_RETRY_MAX_WAIT_" + suffix)); ok {
+			return d
+		}
+	}
+	if d, ok := parseWait(os.Getenv("LOOM_RETRY_MAX_WAIT")); ok {
+		return d
+	}
+	return defaultRetryMaxWait
+}
+
+func parseWait(v string) (time.Duration, bool) {
+	v = strings.TrimSpace(v)
+	if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+		return d, true
+	}
+	if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+		return time.Duration(n) * time.Second, true
+	}
+	return 0, false
+}
+
+// RetryEvent describes one retry of an HTTP provider call.
+type RetryEvent struct {
+	Provider   string
+	Status     int
+	Attempt    int // 1-based retry number for this call
+	Wait       time.Duration
+	RetryAfter bool // wait came from a Retry-After header
+}
+
+type retryCtxKey struct{}
+
+type retryCtx struct {
+	provider string
+	fn       func(RetryEvent)
+}
+
+// WithRetryObserver returns a context that makes HTTP calls under it report
+// each retry to fn and use provider for the per-provider wait budget. The
+// engine uses it to emit provider_retry trace events.
+func WithRetryObserver(ctx context.Context, provider string, fn func(RetryEvent)) context.Context {
+	return context.WithValue(ctx, retryCtxKey{}, retryCtx{provider, fn})
+}
+
+// rateLimitDelay returns the wait before 429 retry number n (0-based) given the
+// time already waited, clipped to the remaining budget. ok is false once the
+// budget is spent (or zero).
+func rateLimitDelay(n int, waited, budget time.Duration) (time.Duration, bool) {
+	remaining := budget - waited
+	if remaining <= 0 {
+		return 0, false
+	}
+	d := rateLimitCap
+	if n < 30 { // avoid shift overflow
+		if b := rateLimitBase << n; b > 0 && b < rateLimitCap {
+			d = b
+		}
+	}
+	if d > remaining {
+		d = remaining
+	}
+	return d, true
+}
+
+const defaultHTTPTimeout = 600 * time.Second
+
 // httpTimeout returns the per-request HTTP timeout: LOOM_HTTP_TIMEOUT
-// (Go duration like "90s", or bare seconds), default 120s.
+// (Go duration like "90s", or bare seconds), default 600s: non-streamed
+// reasoning responses can take minutes before headers arrive.
 func httpTimeout() time.Duration {
 	v := strings.TrimSpace(os.Getenv("LOOM_HTTP_TIMEOUT"))
 	if v == "" {
-		return 120 * time.Second
+		return defaultHTTPTimeout
 	}
 	if d, err := time.ParseDuration(v); err == nil && d > 0 {
 		return d
@@ -179,7 +283,7 @@ func httpTimeout() time.Duration {
 	if n, err := strconv.Atoi(v); err == nil && n > 0 {
 		return time.Duration(n) * time.Second
 	}
-	return 120 * time.Second
+	return defaultHTTPTimeout
 }
 
 // isOpenAIReasoningModel reports o-series and gpt-5 models, which take
@@ -196,15 +300,26 @@ func retryableStatus(code int) bool {
 	return code == http.StatusTooManyRequests || code >= 500
 }
 
+// retryAfter parses a Retry-After header (seconds or HTTP date).
+func retryAfter(h http.Header) (time.Duration, bool) {
+	ra := strings.TrimSpace(h.Get("Retry-After"))
+	if ra == "" {
+		return 0, false
+	}
+	if n, err := strconv.Atoi(ra); err == nil && n >= 0 {
+		return time.Duration(n) * time.Second, true
+	}
+	if t, err := http.ParseTime(ra); err == nil {
+		return time.Until(t), true
+	}
+	return 0, false
+}
+
 // retryDelay honors Retry-After (seconds or HTTP date), else exponential backoff.
 func retryDelay(h http.Header, attempt int) time.Duration {
 	d := retryBaseDelay << attempt
-	if ra := strings.TrimSpace(h.Get("Retry-After")); ra != "" {
-		if n, err := strconv.Atoi(ra); err == nil && n >= 0 {
-			d = time.Duration(n) * time.Second
-		} else if t, err := http.ParseTime(ra); err == nil {
-			d = time.Until(t)
-		}
+	if ra, ok := retryAfter(h); ok {
+		d = ra
 	}
 	if d < 0 {
 		d = 0
@@ -220,6 +335,11 @@ func doJSONPost(ctx context.Context, client *http.Client, endpoint string, heade
 	if err != nil {
 		return nil, err
 	}
+	var rlN int                // 429-without-Retry-After retries taken
+	var rlWaited time.Duration // total wait spent on them
+	rc, _ := ctx.Value(retryCtxKey{}).(retryCtx)
+	budget := retryMaxWaitFor(rc.provider)
+	retries := 0
 	for attempt := 0; ; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 		if err != nil {
@@ -244,8 +364,29 @@ func doJSONPost(ctx context.Context, client *http.Client, endpoint string, heade
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			return body, nil
 		}
-		if retryableStatus(resp.StatusCode) && attempt < maxRetries {
-			t := time.NewTimer(retryDelay(resp.Header, attempt))
+		wait, retry, longExhausted := time.Duration(0), false, false
+		if _, hasRA := retryAfter(resp.Header); resp.StatusCode == http.StatusTooManyRequests && !hasRA {
+			// Per-minute quotas send no Retry-After: wait out the window with
+			// a longer schedule that has its own budget (not maxRetries).
+			if d, ok := rateLimitDelay(rlN, rlWaited, budget); ok {
+				wait, retry = d, true
+				rlN++
+				rlWaited += d
+				attempt-- // long-schedule retries do not use the short budget
+			} else if budget > 0 {
+				longExhausted = true // budget spent: fail now, no short-backoff tail
+			}
+		}
+		if !retry && !longExhausted && retryableStatus(resp.StatusCode) && attempt < maxRetries {
+			wait, retry = retryDelay(resp.Header, attempt), true
+		}
+		if retry {
+			retries++
+			if rc.fn != nil {
+				_, hasRA := retryAfter(resp.Header)
+				rc.fn(RetryEvent{Provider: rc.provider, Status: resp.StatusCode, Attempt: retries, Wait: wait, RetryAfter: hasRA})
+			}
+			t := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
 				t.Stop()

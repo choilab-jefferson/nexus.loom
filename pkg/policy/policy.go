@@ -46,6 +46,9 @@ const (
 	// model gets an error and the run continues; the attempt is traced (policy_violation_recovered) so the host can
 	// record and audit it. The OS sandbox around loom stays the hard boundary. Fatal only in PHI mode.
 	KindPathEscape
+	// KindMalformed: a malformed command call (missing or empty argv, empty argv[0]). Recoverable: the model gets a
+	// tool error stating the expected shape and the run continues.
+	KindMalformed
 )
 
 // String returns the trace/contract name of the kind.
@@ -59,6 +62,8 @@ func (k ViolationKind) String() string {
 		return "path_not_allowed"
 	case KindPathEscape:
 		return "path_escape"
+	case KindMalformed:
+		return "malformed"
 	default:
 		return "fatal"
 	}
@@ -66,7 +71,7 @@ func (k ViolationKind) String() string {
 
 // Recoverable reports whether the violation is returned to the model as a tool error.
 func (k ViolationKind) Recoverable() bool {
-	return k == KindAllowlist || k == KindEvalFlag || k == KindPathNotAllowed || k == KindPathEscape
+	return k == KindAllowlist || k == KindEvalFlag || k == KindPathNotAllowed || k == KindPathEscape || k == KindMalformed
 }
 
 // escapeKind: a path escape is recoverable except in PHI mode, where it ends the run (a PHI-flagged task keeps the
@@ -431,15 +436,19 @@ func matchGlob(pattern, relSlash string) bool {
 // ValidateCommandArgv validates an argv vector against Loom v5.1 §9 rules.
 // evalHint tells the model what to do instead of inline code or a shell: models otherwise try another shell trick.
 const evalHint = "write the code to a file in the workspace (e.g. scripts/step.py) with write_file and run that file " +
-	"(e.g. python3 scripts/step.py); inline code, shells and command substitution are never run"
+	"(e.g. python3 scripts/step.py); inline code, shells and command substitution are never run; " +
+	"one script can loop over many steps, so one turn per step is not needed"
+
+// argvShapeHint tells the model the expected command shape after a malformed call.
+const argvShapeHint = `run_command needs argv: ["python3", "scripts/x.py"]`
 
 func ValidateCommandArgv(argv []string, cfg *PolicyConfig) error {
 	if len(argv) == 0 {
-		return &ViolationError{Reason: "empty command argv"}
+		return &ViolationError{Reason: "empty command argv; " + argvShapeHint, Kind: KindMalformed}
 	}
 	bin := strings.TrimSpace(argv[0])
 	if bin == "" {
-		return &ViolationError{Reason: "empty executable in argv[0]"}
+		return &ViolationError{Reason: "empty executable in argv[0]; " + argvShapeHint, Kind: KindMalformed}
 	}
 	base := filepath.Base(bin)
 	if forbiddenWrappers[base] {

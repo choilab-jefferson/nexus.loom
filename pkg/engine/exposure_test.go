@@ -52,7 +52,7 @@ func builtinsExcept(drop ...string) []string {
 	return out
 }
 
-var cmdToolNames = []string{"run_command", "job_start", "job_status", "job_log", "job_wait", "job_kill"}
+var cmdToolNames = []string{"run_command", "run_script", "job_start", "job_status", "job_log", "job_wait", "job_kill"}
 
 func TestExposureDropsRunCommandWithoutAllowlist(t *testing.T) {
 	pol := policy.DefaultPolicyConfig(t.TempDir())

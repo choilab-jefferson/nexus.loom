@@ -315,6 +315,38 @@ func TestRecoverablePolicyViolationContinuesAndTraces(t *testing.T) {
 	}
 }
 
+func TestEmptyArgvIsRecoverableAndCountsStrikes(t *testing.T) {
+	pol := policy.DefaultPolicyConfig(t.TempDir())
+	pol.AllowCommands = [][]string{{"go", "test"}}
+	mock := providers.NewScriptedMockProvider(
+		toolCallResp("1", "run_command", map[string]any{}),
+		toolCallResp("2", "run_command", map[string]any{"argv": []string{}}),
+		providers.Response{Content: "done", RawStopReason: "stop"},
+	)
+	var buf bytes.Buffer
+	spec := TaskSpec{TaskID: "t", Instruction: "go", Constraints: TaskConstraints{MaxTurns: 6}}
+	res := RunTask(context.Background(), spec, pol, mock, trace.NewWriter(&buf))
+	if res.ExitCode != policy.ExitOK || res.Status == "policy_violation" {
+		t.Fatalf("empty argv must not end the run, got %d %s (%s)", res.ExitCode, res.Status, res.Output)
+	}
+	out := buf.String()
+	if strings.Count(out, `"kind":"malformed"`) != 2 || !strings.Contains(out, `"t":"policy_violation_recovered"`) {
+		t.Errorf("missing malformed policy_violation_recovered events:\n%s", out)
+	}
+
+	// Repeated malformed calls still hit the consecutive tool error limit.
+	var script []providers.Response
+	for i := 0; i < 6; i++ {
+		script = append(script, toolCallResp("c", "run_command", map[string]any{}))
+	}
+	limit := 3
+	spec = TaskSpec{TaskID: "t", Instruction: "go", Constraints: TaskConstraints{MaxTurns: 10, MaxConsecutiveToolErrors: &limit}}
+	res = RunTask(context.Background(), spec, pol, providers.NewScriptedMockProvider(script...), trace.NewWriter(&bytes.Buffer{}))
+	if res.ExitCode != policy.ExitTaskFail || res.Status != "tool_error_strikes" {
+		t.Fatalf("expected tool_error_strikes, got %d %s", res.ExitCode, res.Status)
+	}
+}
+
 func TestRepeatedPolicyViolationHitsStrikeLimit(t *testing.T) {
 	ws := t.TempDir()
 	pol := policy.DefaultPolicyConfig(ws)
@@ -520,5 +552,11 @@ func TestKeepToolResultsOffByDefault(t *testing.T) {
 		if strings.HasPrefix(m.Content, "[loom:elided") {
 			t.Fatalf("elision must be off without keep_tool_results: %q", m.Content)
 		}
+	}
+}
+
+func TestDefaultSystemPromptSaysBatchToolCalls(t *testing.T) {
+	if !strings.Contains(defaultSystemPrompt, "several tool calls in one turn") || !strings.Contains(defaultSystemPrompt, "batch independent reads") {
+		t.Errorf("default system prompt lacks the batching guidance: %q", defaultSystemPrompt)
 	}
 }

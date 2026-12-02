@@ -539,3 +539,19 @@ func TestReadFileLineCountAndFooter(t *testing.T) {
 		t.Fatalf("diffLines empty count = %d, want 0", got)
 	}
 }
+
+// Long dependent chains burn one turn per step: the command tools say how to compute and fetch in one call.
+func TestCommandToolDescriptionsSayOneCall(t *testing.T) {
+	s, err := FilterSchemas([]string{"run_command", "run_script"})
+	if err != nil || len(s) != 2 {
+		t.Fatalf("FilterSchemas: %v %v", s, err)
+	}
+	for _, sc := range s {
+		if !strings.Contains(sc.Description, "then_read") || !strings.Contains(sc.Description, "one call") {
+			t.Errorf("%s description lacks the one-call then_read guidance: %q", sc.Name, sc.Description)
+		}
+		if strings.Count(sc.Description, ". ") > 0 {
+			t.Errorf("%s description should be one sentence: %q", sc.Name, sc.Description)
+		}
+	}
+}

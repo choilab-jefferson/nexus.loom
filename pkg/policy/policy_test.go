@@ -249,6 +249,9 @@ func TestViolationKinds(t *testing.T) {
 		{[]string{"rm", "-rf", "/"}, KindAllowlist},
 		{[]string{"bash", "-c", "echo hi"}, KindEvalFlag},
 		{[]string{"python3", "-c", "1"}, KindEvalFlag},
+		{nil, KindMalformed},
+		{[]string{}, KindMalformed},
+		{[]string{"  ", "x"}, KindMalformed},
 	}
 	for _, c := range cases {
 		k, ok := ViolationKindOf(ValidateCommandArgv(c.argv, cfg))
@@ -259,6 +262,23 @@ func TestViolationKinds(t *testing.T) {
 	_, err := ResolveScopedPath(t.TempDir(), "../escape", false, cfg)
 	if k, ok := ViolationKindOf(err); !ok || k != KindPathEscape || !k.Recoverable() {
 		t.Errorf("path escape is recoverable outside PHI mode, got %v %v", k, ok)
+	}
+}
+
+func TestMalformedArgvIsRecoverableWithShapeHint(t *testing.T) {
+	cfg := DefaultPolicyConfig(t.TempDir())
+	for _, argv := range [][]string{nil, {""}} {
+		err := ValidateCommandArgv(argv, cfg)
+		k, ok := ViolationKindOf(err)
+		if !ok || k != KindMalformed || !k.Recoverable() || k.String() != "malformed" {
+			t.Fatalf("%q: got kind %v ok=%v err=%v", argv, k, ok, err)
+		}
+		if !strings.Contains(err.Error(), `run_command needs argv: ["python3", "scripts/x.py"]`) {
+			t.Errorf("%q: error lacks the expected shape: %v", argv, err)
+		}
+	}
+	if KindFatal != 0 || KindFatal.Recoverable() {
+		t.Errorf("zero value must stay fatal and non-recoverable")
 	}
 }
 
@@ -283,5 +303,11 @@ func TestEvalFlagRefusalsSayWhatToDoInstead(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "write the code to a file in the workspace") {
 			t.Errorf("%v: refusal should say what to do instead, got %v", argv, err)
 		}
+	}
+}
+
+func TestEvalHintSaysOneScriptCanLoop(t *testing.T) {
+	if !strings.Contains(evalHint, "one script can loop over many steps") {
+		t.Errorf("evalHint lacks the loop-in-one-script guidance: %q", evalHint)
 	}
 }

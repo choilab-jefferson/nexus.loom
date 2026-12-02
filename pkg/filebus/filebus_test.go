@@ -533,3 +533,32 @@ func TestNotifyWakesReceiver(t *testing.T) {
 	b2 := open(t)
 	b2.notify("none", "m1763245081123-3fa9c2d1-000001") // no session: must not panic
 }
+
+// A sender may be a structured address (nexus.lite validate_sender): it is never a path, so `/` is fine there,
+// while targets stay strict.
+func TestValidSender(t *testing.T) {
+	for _, n := range []string{"", ".", "..", `a\b`, "a\nb", "a\x00b", "a\x7fb"} {
+		if ValidSender(n) == nil {
+			t.Errorf("sender %q accepted", n)
+		}
+	}
+	for _, n := range []string{"alice", "uid/project/iid", ".hidden", "a b"} {
+		if err := ValidSender(n); err != nil {
+			t.Errorf("sender %q rejected: %v", n, err)
+		}
+	}
+	b, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := b.Send(Outgoing{Sender: "uid/project/iid", Target: "loom-a1", Kind: "dm", Body: "hi"})
+	if err != nil || m.Sender != "uid/project/iid" {
+		t.Fatalf("structured sender: %v %+v", err, m)
+	}
+	if _, err := b.Send(Outgoing{Sender: "..", Target: "loom-a1", Kind: "dm"}); err == nil {
+		t.Error("sender .. accepted")
+	}
+	if _, err := b.Send(Outgoing{Sender: "s", Target: "uid/project/iid", Kind: "dm"}); err == nil {
+		t.Error("structured target accepted")
+	}
+}

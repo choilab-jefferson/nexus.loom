@@ -252,6 +252,9 @@ func TestOllamaProviderLocalHTTP(t *testing.T) {
 }
 
 func TestDoJSONPostAuthStatuses(t *testing.T) {
+	fastRetries(t)
+	shrinkRateLimit(t)
+	t.Setenv("LOOM_RETRY_MAX_WAIT", "10ms")
 	for _, code := range []int{401, 403, 429, 500} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "nope", code)
