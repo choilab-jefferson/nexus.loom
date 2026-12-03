@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,11 +29,11 @@ import (
 
 // Loop mode (`loom serve`): a long-lived, non-interactive loom controlled only through the nexus file bus
 // (nexus.lite docs/specs/file-bus.md section 13). One persistent loom.context.v1, one user turn per
-// loom.task, control messages handled only at turn boundaries.
+// loom.task, control messages handled at turn boundaries; inside a turn only loom.steer is read, between model calls.
 
 // Kinds handled / emitted in loop mode (advertised by `capabilities --json`).
 var (
-	loopKindsIn  = []string{"loom.task", "loom.prompt", "dm", "loom.inject", "loom.extract", "loom.stop", "loom.resume"}
+	loopKindsIn  = []string{"loom.task", "loom.prompt", "dm", "loom.inject", "loom.extract", "loom.stop", "loom.resume", "loom.steer", "loom.followup"}
 	loopKindsOut = []string{"loom.result", "loom.extracted", "loom.state", "job"}
 )
 
@@ -93,6 +94,8 @@ type server struct {
 	lastActivity time.Time
 	dirty        bool // a turn ran since the last idle announcement
 	done         map[string]bool
+	steerRecs    []*steerRec     // steers handed to the running turn; acked only once the context holding them is written
+	steerAcked   map[string]bool // applied steers recorded in state (stateSteersApplied), not yet acked on the bus
 	jobWake      chan struct{}
 }
 
@@ -172,8 +175,9 @@ func (s *server) emitState(target, state, reason string) {
 // controlError reports a failed control message as loom.result harness_error with a reason. It never ends the loop:
 // the caller acks the message and keeps serving (only startup/config errors exit 2).
 func (s *server) controlError(m filebus.Message, reason string) {
+	class, retry := engine.Classify("harness_error", "")
 	s.emit(s.reply(m), "loom.result", reason, map[string]any{"request": m.ID, "status": "harness_error",
-		"exit_code": policy.ExitHarnessErr, "turns": 0, "usage": engine.Usage{}, "reason": reason}, m.ID, taskMeta(m))
+		"stop_class": class, "retryable": retry, "exit_code": policy.ExitHarnessErr, "turns": 0, "usage": engine.Usage{}, "reason": reason}, m.ID, taskMeta(m))
 }
 
 // replyTarget is where a reply to m goes: meta.reply_to if it is a valid single bus target, else the sender.
@@ -258,7 +262,11 @@ func serveLoop(ctx context.Context, cfg serveConfig) int {
 	s.bus = bus
 	s.pol = policy.DefaultPolicyConfig(cfg.Workspace)
 	s.pol.PHIMode = cfg.PHI || strings.EqualFold(os.Getenv("NEXUS_SENSITIVITY"), "phi")
-	prov, err := buildProvider(cfg.ProviderName, cfg.ModelName, s.pol.PHIMode)
+	if err := phiFetchConflict(s.pol.PHIMode, cfg.Base.Constraints.FetchDomains); err != nil {
+		return fail("%v", err)
+	}
+	s.pol.JobsRoot = cfg.Base.Constraints.JobsRoot
+	prov, err := buildProviderChain(cfg.ProviderName, cfg.ModelName, cfg.Base.Constraints.FallbackModels, s.pol.PHIMode)
 	if err != nil {
 		return fail("provider: %v", err)
 	}
@@ -337,6 +345,7 @@ func serveLoop(ctx context.Context, cfg serveConfig) int {
 	}()
 
 	s.emitState("", "started", "")
+	s.loadSteerAcks(st)
 	s.recoverInflight(st)
 	return s.run(ctx, notifier)
 }
@@ -444,8 +453,9 @@ func (s *server) drain(ctx context.Context) (int, bool) {
 			if len(s.done) > 10000 {
 				s.done = map[string]bool{}
 			}
-			if s.done[m.ID] {
+			if s.done[m.ID] || s.steerAcked[m.ID] {
 				s.ack(m.ID)
+				s.clearSteerAck(m.ID)
 				continue
 			}
 			progressed = true
@@ -477,7 +487,10 @@ func (s *server) handle(ctx context.Context, m filebus.Message) (int, bool) {
 		return 0, false
 	}
 	switch m.Kind {
-	case "loom.task", "loom.prompt", "dm": // dm: plain nexus/lite `bus send`, the body is the prompt
+	// dm: plain nexus/lite `bus send`, the body is the prompt. loom.followup is a task that a running turn
+	// leaves unacked (it runs as the next user turn); a loom.steer that reaches a boundary because no turn
+	// was running (or it arrived too late) starts a turn the same way.
+	case "loom.task", "loom.prompt", "dm", "loom.followup", "loom.steer":
 		return s.handleTask(ctx, m)
 	case "loom.inject":
 		s.setPeer(s.reply(m))
@@ -545,6 +558,12 @@ func (s *server) handleTask(ctx context.Context, m filebus.Message) (int, bool) 
 	})
 }
 
+// steerRec is a loom.steer read mid-turn. applied is set when the engine appended it to the conversation.
+type steerRec struct {
+	id, text string
+	applied  bool
+}
+
 type turnCall struct {
 	instruction string
 	seedFiles   []string
@@ -566,7 +585,8 @@ func (s *server) runAndReply(ctx context.Context, reqID, target string, meta map
 	s.turnsUsed++
 	s.dirty = true
 	s.lastActivity = time.Now()
-	data := map[string]any{"request": reqID, "status": res.Status, "exit_code": res.ExitCode, "turns": res.Turns,
+	data := map[string]any{"request": reqID, "status": res.Status, "stop_class": res.StopClass, "retryable": res.Retryable,
+		"exit_code": res.ExitCode, "turns": res.Turns,
 		"user_turn": res.UserTurn, "usage": res.Usage, "trace": s.relBus(tc.trace), "run_id": res.RunID}
 	if res.ContextPath != "" {
 		data["context_path"] = s.relBus(res.ContextPath)
@@ -673,7 +693,10 @@ func (s *server) runTurn(ctx context.Context, reqID string, tc *turnCall) engine
 	}
 	defer tw.Close()
 
-	opts := engine.RunOptions{Resume: resume, TracePath: tc.trace, OnCheckpoint: func(cp engine.Checkpoint) { writeCkpt(meta, cp) }}
+	opts := engine.RunOptions{Resume: resume, TracePath: tc.trace, OnCheckpoint: func(cp engine.Checkpoint) { writeCkpt(meta, cp) },
+		Steer: s.pollSteer, SteerApplied: s.steerApplied}
+	s.steerRecs = nil
+	defer func() { s.steerRecs = nil }()
 	if resume == nil {
 		opts.Context = s.ctx
 	} else if meta.Prior != nil {
@@ -694,6 +717,16 @@ func (s *server) runTurn(ctx context.Context, reqID string, tc *turnCall) engine
 		} else {
 			s.ctx = next
 			res.ContextPath = s.ctxPath
+			// The steers the engine appended are now persisted: record them as acked in state at once, so a
+			// signal before the boundary drain cannot replay them as tasks, and let the drain ack them on the
+			// bus in id order. A steer that never reached the conversation stays unacked and runs as a task.
+			var applied []string
+			for _, r := range s.steerRecs {
+				if r.applied {
+					applied = append(applied, r.id)
+				}
+			}
+			s.recordSteerAcks(applied)
 		}
 	}
 	return res
@@ -718,7 +751,9 @@ func (s *server) recoverInflight(st map[string]any) {
 	target, _ := st["reply_to"].(string)
 	trace, _ := st["trace"].(string)
 	synthetic, _ := st["synthetic"].(bool)
-	data := map[string]any{"request": id, "status": "interrupted", "exit_code": policy.ExitInterrupted, "turns": 0,
+	class, retry := engine.Classify("interrupted", "")
+	data := map[string]any{"request": id, "status": "interrupted", "stop_class": class, "retryable": retry,
+		"exit_code": policy.ExitInterrupted, "turns": 0,
 		"usage": engine.Usage{}, "trace": trace}
 	if s.ctx != nil {
 		data["context_path"] = s.relBus(s.ctxPath)
@@ -767,6 +802,146 @@ func (s *server) handleResume(ctx context.Context, m filebus.Message) (int, bool
 	return s.runAndReply(ctx, m.ID, s.reply(m), taskMeta(m), false, func(tc *turnCall) {
 		tc.resume, tc.trace = &cf, trace
 	})
+}
+
+// pollSteer is the in-turn inbox check, called by the engine between model calls on the serve goroutine. It
+// reads only loom.steer messages and never acks: an ack raises the cursor high-water mark, which can hide an
+// older unacked message, and a steer not yet persisted must survive a crash. Each steer is handed to the
+// engine once and remembered; runTurn marks it done after the context is written, and the boundary drain acks
+// it in id order. Every other kind, loom.followup included, stays unacked for the drain, so a follow-up runs
+// as the next user turn. A steer carries no constraints: the budgets of the running turn apply.
+func (s *server) pollSteer() []string {
+	msgs, err := s.bus.Unacked(s.cfg.Name, filebus.DefaultConsumer, 0)
+	if err != nil {
+		s.logf("inbox read: %v", err)
+		return nil
+	}
+	var out []string
+	for _, m := range msgs {
+		if m.Kind != "loom.steer" || m.Sender == s.cfg.Name || s.done[m.ID] || s.steerAcked[m.ID] || s.steerSeen(m.ID) {
+			continue
+		}
+		s.lastActivity = time.Now()
+		text, err := s.steerText(m)
+		switch {
+		case err != nil:
+			s.controlError(m, "steer body: "+err.Error())
+			s.done[m.ID] = true
+		case strings.TrimSpace(text) == "":
+			s.done[m.ID] = true
+		default:
+			s.steerRecs = append(s.steerRecs, &steerRec{id: m.ID, text: text})
+			out = append(out, text)
+		}
+	}
+	return out
+}
+
+func (s *server) steerSeen(id string) bool {
+	for _, r := range s.steerRecs {
+		if r.id == id {
+			return true
+		}
+	}
+	return false
+}
+
+// stateSteersApplied is the state key listing steers already written into the persisted context but not yet
+// acked on the bus. The bus ack waits for the boundary drain (acking out of id order raises the cursor
+// high-water mark past older unacked messages); this record is the durable ack until then.
+const stateSteersApplied = "steers_applied"
+
+// recordSteerAcks durably marks applied steers as handled, right after the context holding them is written.
+func (s *server) recordSteerAcks(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	if s.steerAcked == nil {
+		s.steerAcked = map[string]bool{}
+	}
+	for _, id := range ids {
+		s.done[id] = true
+		s.steerAcked[id] = true
+	}
+	if err := s.bus.StateUpdate(s.cfg.Name, map[string]any{stateSteersApplied: s.steerAckList()}); err != nil {
+		s.logf("steer ack record: %v", err)
+	}
+}
+
+// clearSteerAck drops id from the durable record once the bus ack is written.
+func (s *server) clearSteerAck(id string) {
+	if !s.steerAcked[id] {
+		return
+	}
+	delete(s.steerAcked, id)
+	var err error
+	if len(s.steerAcked) == 0 {
+		err = s.bus.StateUpdate(s.cfg.Name, nil, stateSteersApplied)
+	} else {
+		err = s.bus.StateUpdate(s.cfg.Name, map[string]any{stateSteersApplied: s.steerAckList()})
+	}
+	if err != nil {
+		s.logf("steer ack record: %v", err)
+	}
+}
+
+func (s *server) steerAckList() []string {
+	out := make([]string, 0, len(s.steerAcked))
+	for id := range s.steerAcked {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// loadSteerAcks restores the durable steer acks of a previous run, so the drain acks those steers instead of
+// running them as tasks. Ids no longer unacked on the bus are dropped from the record.
+func (s *server) loadSteerAcks(st map[string]any) {
+	raw, _ := st[stateSteersApplied].([]any)
+	if len(raw) == 0 {
+		return
+	}
+	pending := map[string]bool{}
+	if msgs, err := s.bus.Unacked(s.cfg.Name, filebus.DefaultConsumer, 0); err == nil {
+		for _, m := range msgs {
+			pending[m.ID] = true
+		}
+	}
+	s.steerAcked = map[string]bool{}
+	for _, v := range raw {
+		if id, ok := v.(string); ok && pending[id] {
+			s.steerAcked[id] = true
+		}
+	}
+	if len(s.steerAcked) != len(raw) {
+		if len(s.steerAcked) == 0 {
+			_ = s.bus.StateUpdate(s.cfg.Name, nil, stateSteersApplied)
+		} else {
+			_ = s.bus.StateUpdate(s.cfg.Name, map[string]any{stateSteersApplied: s.steerAckList()})
+		}
+	}
+}
+
+// steerApplied records which steer texts the engine appended to the conversation.
+func (s *server) steerApplied(texts []string) {
+	for _, t := range texts {
+		for _, r := range s.steerRecs {
+			if !r.applied && r.text == t {
+				r.applied = true
+				break
+			}
+		}
+	}
+}
+
+// steerText is the message text of a loom.steer: data.prompt, else the body (inline or body_ref blob).
+func (s *server) steerText(m filebus.Message) (string, error) {
+	var d taskData
+	_ = json.Unmarshal(m.Data, &d)
+	if strings.TrimSpace(d.Prompt) != "" {
+		return d.Prompt, nil
+	}
+	return s.bus.Body(m)
 }
 
 // ---- inject / extract ----
@@ -956,7 +1131,7 @@ func (s *server) emitJob(id, verdict string, rc *int) {
 	if rc != nil {
 		rcv, rcText = *rc, fmt.Sprint(*rc)
 	}
-	data := map[string]any{"name": id, "verdict": verdict, "rc": rcv, "run_dir": tools.JobRecordPath(id),
+	data := map[string]any{"name": id, "verdict": verdict, "rc": rcv, "run_dir": tools.JobRunDir(s.pol, id),
 		"ts": float64(time.Now().UnixMilli()) / 1000, "supervisor": "loom", "job_id": id}
 	target := s.getPeer()
 	if target == "" {
@@ -1035,7 +1210,19 @@ func runServe(args []string) int {
 		fmt.Fprintf(os.Stderr, "loom serve error: %v\n", err)
 		return policy.ExitHarnessErr
 	}
+	if err := bf.applyTokenFile(); err != nil {
+		fmt.Fprintf(os.Stderr, "loom serve error: %v\n", err)
+		return policy.ExitHarnessErr
+	}
 	capf.apply(&base)
+	if err := policy.ValidateOpenWrappers(base.Constraints.OpenWrappers); err != nil {
+		fmt.Fprintf(os.Stderr, "loom serve error: %v\n", err)
+		return policy.ExitHarnessErr
+	}
+	if err := policy.ValidateFetchDomains(base.Constraints.FetchDomains); err != nil {
+		fmt.Fprintf(os.Stderr, "loom serve error: %v\n", err)
+		return policy.ExitHarnessErr
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return serveLoop(ctx, serveConfig{

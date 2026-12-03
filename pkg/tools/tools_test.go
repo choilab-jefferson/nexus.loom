@@ -112,7 +112,7 @@ func TestCanonicalToolSchemasJSONDeterministic(t *testing.T) {
 	}
 }
 
-func TestScrubSubprocessEnvAndIKBTokenInjection(t *testing.T) {
+func TestScrubSubprocessEnvNoImplicitIKBToken(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("NEXUS_CONFIG_HOME", tmp)
 	t.Setenv("IKB_MCP_TOKEN", "")
@@ -127,19 +127,19 @@ func TestScrubSubprocessEnvAndIKBTokenInjection(t *testing.T) {
 		"NEXUS_GEMINI_API_KEY=AIzaSecret",
 		"NEXUS_GOOGLE_AGENT_API_KEY=AIzaGAPSecret",
 		"TYPESAFE_API_KEY=ts-secret",
+		"IKB_MCP_TOKEN=ikb-env-secret",
 	}
 
-	scrubbedOther := strings.Join(scrubSubprocessEnv(rawEnv, "/usr/bin/pytest"), "\n")
-	if strings.Contains(scrubbedOther, "sk-ant-secret") ||
-		strings.Contains(scrubbedOther, "AIzaSecret") ||
-		strings.Contains(scrubbedOther, "ts-secret") ||
-		strings.Contains(scrubbedOther, "ikb-secret-777") {
-		t.Fatalf("expected API keys to be scrubbed from non-ikb subprocess env, got:\n%s", scrubbedOther)
+	scrubbed := strings.Join(scrubSubprocessEnv(rawEnv), "\n")
+	for _, secret := range []string{"sk-ant-secret", "AIzaSecret", "ts-secret", "ikb-secret-777", "ikb-env-secret"} {
+		if strings.Contains(scrubbed, secret) {
+			t.Fatalf("expected %q scrubbed from subprocess env (no implicit ikb injection), got:\n%s", secret, scrubbed)
+		}
 	}
 
-	scrubbedIKB := strings.Join(scrubSubprocessEnv(rawEnv, "/usr/local/bin/ikb"), "\n")
-	if !strings.Contains(scrubbedIKB, "IKB_MCP_TOKEN=ikb-secret-777") || !strings.Contains(scrubbedIKB, "IKB_API_TOKEN=ikb-secret-777") {
-		t.Fatalf("expected IKB_MCP_TOKEN and IKB_API_TOKEN injected for ikb binary, got:\n%s", scrubbedIKB)
+	passed := strings.Join(scrubSubprocessEnv(rawEnv, "IKB_MCP_TOKEN"), "\n")
+	if !strings.Contains(passed, "IKB_MCP_TOKEN=ikb-env-secret") {
+		t.Fatalf("expected IKB_MCP_TOKEN to pass only when named in passEnv, got:\n%s", passed)
 	}
 }
 
@@ -205,7 +205,7 @@ func TestWriteNoFollowLeafSwap(t *testing.T) {
 func TestScrubEnvIsAllowlist(t *testing.T) {
 	raw := []string{"PATH=/bin", "HOME=/h", "LC_ALL=C", "GOOGLE_API_KEY=a", "HF_TOKEN=b", "GH_TOKEN=c",
 		"GITLAB_TOKEN=d", "AWS_SECRET_ACCESS_KEY=e", "IKB_MCP_TOKEN=f"}
-	got := strings.Join(scrubSubprocessEnv(raw, "/bin/ls"), "\n")
+	got := strings.Join(scrubSubprocessEnv(raw), "\n")
 	for _, s := range []string{"GOOGLE_API_KEY", "HF_TOKEN", "GH_TOKEN", "GITLAB_TOKEN", "AWS_", "IKB_MCP_TOKEN"} {
 		if strings.Contains(got, s) {
 			t.Errorf("env leaked %s: %s", s, got)
@@ -349,7 +349,7 @@ func TestScrubEnvMLDefaultsAndPassEnv(t *testing.T) {
 		"HF_HOME=/h", "TRANSFORMERS_CACHE=/t", "OMP_NUM_THREADS=4", "HF_TOKEN=hf-secret", "HF_FOO=1",
 		"MYAPP_A=1", "MYAPP_API_KEY=k", "MYAPP_TOKEN=tt", "OTHER=1",
 	}
-	m := envMap(scrubSubprocessEnv(raw, "/bin/x"))
+	m := envMap(scrubSubprocessEnv(raw))
 	for _, k := range []string{"PYTHONPATH", "PYTHONUNBUFFERED", "CUDA_VISIBLE_DEVICES", "CUDA_HOME", "CUDA_FOO", "HF_HOME", "TRANSFORMERS_CACHE", "OMP_NUM_THREADS"} {
 		if _, ok := m[k]; !ok {
 			t.Errorf("default %s dropped", k)
@@ -360,7 +360,7 @@ func TestScrubEnvMLDefaultsAndPassEnv(t *testing.T) {
 			t.Errorf("%s should be dropped by default", k)
 		}
 	}
-	m = envMap(scrubSubprocessEnv(raw, "/bin/x", "HF_*", "MYAPP_*"))
+	m = envMap(scrubSubprocessEnv(raw, "HF_*", "MYAPP_*"))
 	if _, ok := m["HF_FOO"]; !ok {
 		t.Error("HF_* prefix should pass HF_FOO")
 	}
@@ -372,7 +372,7 @@ func TestScrubEnvMLDefaultsAndPassEnv(t *testing.T) {
 			t.Errorf("%s must stay blocked under a prefix", k)
 		}
 	}
-	m = envMap(scrubSubprocessEnv(raw, "/bin/x", "HF_*", "HF_TOKEN"))
+	m = envMap(scrubSubprocessEnv(raw, "HF_*", "HF_TOKEN"))
 	if m["HF_TOKEN"] != "hf-secret" {
 		t.Error("exact HF_TOKEN should pass")
 	}

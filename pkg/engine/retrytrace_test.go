@@ -44,3 +44,61 @@ func TestRunSurvives429AndTracesProviderRetry(t *testing.T) {
 		}
 	}
 }
+
+// A primary that answers 503 on every try hands the run to the fallback: it completes, the trace has
+// exactly one provider_switch, and usage is the sum over both providers' answered turns.
+func TestRunCompletesOnFallbackAfter503(t *testing.T) {
+	var primaryHits int32
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&primaryHits, 1)
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer primary.Close()
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"done"}}],"usage":{"prompt_tokens":7,"completion_tokens":3}}`))
+	}))
+	defer fallback.Close()
+
+	prov := providers.NewFallback(
+		&providers.OpenAIProvider{BaseURL: primary.URL, Model: "big", Name: "cloudx", Client: primary.Client()},
+		&providers.OpenAIProvider{BaseURL: fallback.URL, Model: "small", Name: "localx", Client: fallback.Client()},
+	)
+	var buf bytes.Buffer
+	spec := TaskSpec{TaskID: "t-fb", Agent: "coder", Instruction: "hi", Constraints: TaskConstraints{MaxTurns: 2}}
+	res := RunTask(context.Background(), spec, policy.DefaultPolicyConfig(t.TempDir()), prov, trace.NewWriter(&buf))
+	if res.ExitCode != policy.ExitOK || res.Output != "done" {
+		t.Fatalf("exit=%d output=%s", res.ExitCode, res.Output)
+	}
+	out := buf.String()
+	if n := strings.Count(out, `"t":"provider_switch"`); n != 1 {
+		t.Fatalf("want 1 provider_switch, got %d:\n%s", n, out)
+	}
+	for _, frag := range []string{`"from":"cloudx:big"`, `"to":"localx:small"`, `"reason":"server_error"`, `"status":503`, `"provider":"localx"`} {
+		if !strings.Contains(out, frag) {
+			t.Errorf("trace missing %s:\n%s", frag, out)
+		}
+	}
+	if res.Usage.PromptTokens != 7 || res.Usage.CompletionTokens != 3 {
+		t.Errorf("usage = %+v", res.Usage)
+	}
+	if atomic.LoadInt32(&primaryHits) == 0 {
+		t.Error("primary was never tried")
+	}
+}
+
+// Without a fallback the same outage still ends the run as provider_error (exit 1).
+func TestRunWithoutFallbackStillFailsOn503(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	prov := &providers.OpenAIProvider{BaseURL: srv.URL, Model: "big", Client: srv.Client()}
+	var buf bytes.Buffer
+	spec := TaskSpec{TaskID: "t-nofb", Agent: "coder", Instruction: "hi", Constraints: TaskConstraints{MaxTurns: 2}}
+	res := RunTask(context.Background(), spec, policy.DefaultPolicyConfig(t.TempDir()), prov, trace.NewWriter(&buf))
+	if res.ExitCode != policy.ExitTaskFail || res.Status != "provider_error" || strings.Contains(buf.String(), "provider_switch") {
+		t.Fatalf("exit=%d status=%s", res.ExitCode, res.Status)
+	}
+}

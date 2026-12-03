@@ -39,6 +39,17 @@ func startJob(t *testing.T, cfg *policy.PolicyConfig, argv []string, detach bool
 	if err := json.Unmarshal([]byte(res.Output), &m); err != nil {
 		t.Fatal(err)
 	}
+	// A lite-layout job's reaper writes ended/rc into the run dir after exit: end the
+	// job and wait for the reaper before TempDir cleanup (registered earlier, runs later).
+	jobMu.Lock()
+	lj := jobLive[m.JobID]
+	jobMu.Unlock()
+	if lj != nil && lj.lite && lj.done != nil {
+		t.Cleanup(func() {
+			_ = syscall.Kill(-m.PID, syscall.SIGKILL)
+			<-lj.done
+		})
+	}
 	return m
 }
 

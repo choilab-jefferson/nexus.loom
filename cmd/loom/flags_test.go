@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"github.com/choilab-jefferson/nexus.loom/pkg/policy"
 	"io"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/choilab-jefferson/nexus.loom/pkg/engine"
@@ -134,7 +136,40 @@ func TestMaxRepeatCallsFlag(t *testing.T) {
 	if _, ok := capabilitiesMap()["text_tool_call_nudge"].(map[string]any); !ok {
 		t.Fatal("capabilities lacks text_tool_call_nudge")
 	}
+	if _, ok := capabilitiesMap()["empty_reply_nudge"].(map[string]any); !ok {
+		t.Fatal("capabilities lacks empty_reply_nudge")
+	}
 	if _, ok := capabilitiesMap()["output_truncation_recovery"].(map[string]any); !ok {
 		t.Fatal("capabilities lacks output_truncation_recovery")
+	}
+}
+
+func TestJobsRootFlagReachesPolicy(t *testing.T) {
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	bf := addBudgetFlags(fs)
+	if err := fs.Parse([]string{"--jobs-root", "/tmp/loom-jobs"}); err != nil {
+		t.Fatal(err)
+	}
+	spec := engine.TaskSpec{}
+	bf.apply(&spec)
+	pol := policy.DefaultPolicyConfig(t.TempDir())
+	applyPolicyExtras(spec, pol)
+	if pol.JobsRoot != "/tmp/loom-jobs" {
+		t.Errorf("JobsRoot = %q", pol.JobsRoot)
+	}
+	// never serialized into a task spec
+	if raw, _ := json.Marshal(spec); strings.Contains(string(raw), "loom-jobs") {
+		t.Errorf("jobs root leaked into spec JSON: %s", raw)
+	}
+	// unset flag leaves the policy empty (env fallback happens in pkg/tools)
+	fs2 := flag.NewFlagSet("t", flag.ContinueOnError)
+	bf2 := addBudgetFlags(fs2)
+	_ = fs2.Parse(nil)
+	spec2 := engine.TaskSpec{}
+	bf2.apply(&spec2)
+	pol2 := policy.DefaultPolicyConfig(t.TempDir())
+	applyPolicyExtras(spec2, pol2)
+	if pol2.JobsRoot != "" {
+		t.Errorf("JobsRoot = %q, want empty", pol2.JobsRoot)
 	}
 }

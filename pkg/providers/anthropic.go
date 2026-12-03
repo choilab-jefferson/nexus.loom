@@ -65,7 +65,7 @@ func (p *AnthropicProvider) Chat(ctx context.Context, prefix compact.PrefixHeade
 		}
 	}
 	if strings.TrimSpace(p.APIKey) == "" {
-		return Response{}, fmt.Errorf("ANTHROPIC_API_KEY (or NEXUS_ANTHROPIC_API_KEY) is not set in the environment (or the optional Nexus token file ~/.config/nexus/tokens.env)")
+		return Response{}, fmt.Errorf("ANTHROPIC_API_KEY (or NEXUS_ANTHROPIC_API_KEY) is not set in the environment (or in the file given with --token-file)")
 	}
 	if maxTokens <= 0 {
 		maxTokens = DefaultMaxOutputTokens

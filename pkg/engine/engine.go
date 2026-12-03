@@ -61,6 +61,17 @@ type TaskConstraints struct {
 	// MaxToolCallsPerTurn rejects a model turn returning more tool calls (0 = unlimited).
 	MaxToolCallsPerTurn int              `json:"max_tool_calls_per_turn,omitempty"`
 	AllowCommands       AllowCommandList `json:"allow_commands"`
+	// FallbackModels is the ordered PROVIDER:MODEL list tried when the primary provider fails with an
+	// outage error (retry-exhausted 429/5xx or transport failure) or model_not_found; the CLI builds the
+	// chain. Under PHI mode every entry must be a local provider. Default none.
+	FallbackModels []string `json:"fallback_models,omitempty"`
+	// OpenWrappers names the user-opened wrappers (subset of make, npm, npx, uvx; exact names).
+	// Default none. An opened wrapper must still match an allow_commands prefix; shells, eval,
+	// exec, sudo and su are never openable.
+	OpenWrappers []string `json:"open_wrappers,omitempty"`
+	// FetchDomains enables the fetch_url tool for these exact hosts (host or host:port; port 443
+	// unless given); off by default. https GET only, redirects re-checked, refused under PHI.
+	FetchDomains []string `json:"fetch_domains,omitempty"`
 	// PassEnv extends the run_command env allowlist (names or PREFIX* patterns).
 	// Secret-looking names pass only when listed exactly.
 	PassEnv []string `json:"pass_env,omitempty"`
@@ -74,6 +85,9 @@ type TaskConstraints struct {
 	// ReadonlyGlabGroups: groups allowed as the first segment of a 3-segment
 	// glab -R value. Default: none (3-segment forms refused).
 	ReadonlyGlabGroups []string `json:"readonly_glab_groups,omitempty"`
+	// JobsRoot is set by --jobs-root only (never from a spec file): job tools then use the
+	// nexus-lite job-record layout under this directory. Not serialized.
+	JobsRoot string `json:"-"`
 	// MaxCmdTimeoutSec raises/lowers the run_command timeout_s clamp (0 = policy default 300).
 	MaxCmdTimeoutSec int `json:"max_cmd_timeout_sec,omitempty"`
 	// MaxToolResultBytes caps each tool result fed back to the model (head and tail
@@ -84,6 +98,11 @@ type TaskConstraints struct {
 	// KeepToolResults keeps only the last K tool results verbatim in the running
 	// context; older ones are replaced by their first lines (0 = keep all).
 	KeepToolResults int `json:"keep_tool_results,omitempty"`
+	// Compaction selects what a threshold compaction does beyond folding old tool results
+	// into stubs: "fold" (default, deterministic) or "summarize" (one extra model call writes
+	// a summary of the folded span; it counts toward usage and max_total_tokens, and any
+	// failure falls back to fold).
+	Compaction string `json:"compaction,omitempty"`
 	// Tools is the explicit set of built-in tools exposed to the model (empty = all).
 	// run_command is never exposed while the effective allow_commands list is empty.
 	Tools []string `json:"tools,omitempty"`
@@ -113,6 +132,11 @@ type TaskConstraints struct {
 	// of being accepted as the final answer (nil = DefaultTextToolCallNudges; 0 = off). Never on
 	// the last turn: there is no turn left to retry.
 	MaxTextToolCallNudges *int `json:"max_text_tool_call_nudges,omitempty"`
+	// MaxEmptyReplyNudges bounds how often a response with no native tool calls and empty content
+	// (typically a thinking model that spent its tokens on thinking) is bounced back to the model;
+	// once spent, or on the last turn, the run ends with status empty_response (nil =
+	// DefaultEmptyReplyNudges; 0 = end on the first empty reply).
+	MaxEmptyReplyNudges *int `json:"max_empty_reply_nudges,omitempty"`
 	// MaxOutputTruncations bounds how often a response cut off at max_output_tokens is recovered
 	// (the truncated text is kept, its tool calls are never executed, and the model is told to
 	// write in smaller pieces) before the run ends with status max_tokens (nil =
@@ -185,6 +209,9 @@ type EscalationPayload struct {
 	Branch        string    `json:"branch,omitempty"`
 	CloudEligible bool      `json:"cloud_eligible"`
 	TaskSlice     TaskSlice `json:"task_slice"`
+	// StopClass and Retryable mirror TaskResult (always "escalation" / false); additive.
+	StopClass string `json:"stop_class"`
+	Retryable bool   `json:"retryable"`
 }
 
 // SchemaVersion is the version of the TaskResult / EscalationPayload JSON contract
@@ -193,17 +220,21 @@ const SchemaVersion = 1
 
 // TaskResult captures the terminal outcome of RunTask.
 type TaskResult struct {
-	SchemaVersion int                `json:"schema_version"`
-	ExitCode      int                `json:"exit_code"`
-	Status        string             `json:"status"`
-	Output        string             `json:"output"`
-	Turns         int                `json:"turns"`
-	PrefixHash    string             `json:"prefix_hash"`
-	Compactions   int                `json:"compactions"`
-	Escalation    *EscalationPayload `json:"escalation,omitempty"`
-	RunID         string             `json:"run_id,omitempty"`
-	Usage         Usage              `json:"usage"`
-	FilesChanged  FilesChanged       `json:"files_changed"`
+	SchemaVersion int    `json:"schema_version"`
+	ExitCode      int    `json:"exit_code"`
+	Status        string `json:"status"`
+	// StopClass is the stable stop class of Status and Retryable says whether the same task may
+	// succeed on another attempt (pkg/engine/stopclass.go, docs/contract.md). Additive.
+	StopClass    string             `json:"stop_class"`
+	Retryable    bool               `json:"retryable"`
+	Output       string             `json:"output"`
+	Turns        int                `json:"turns"`
+	PrefixHash   string             `json:"prefix_hash"`
+	Compactions  int                `json:"compactions"`
+	Escalation   *EscalationPayload `json:"escalation,omitempty"`
+	RunID        string             `json:"run_id,omitempty"`
+	Usage        Usage              `json:"usage"`
+	FilesChanged FilesChanged       `json:"files_changed"`
 	// UserTurn is the 1-based user-turn index of this invocation within its context
 	// (1 for a fresh run). Usage above is THIS invocation only; CumulativeUsage adds all
 	// prior user turns from --context-in. Budgets (max_total_tokens) apply to Usage.
@@ -270,6 +301,15 @@ type RunOptions struct {
 	ProviderName    string
 	ModelName       string
 	BudgetOverrides BudgetOverrides
+	// Steer, when set, is polled before every model call (never inside a tool call). Each returned string is
+	// appended to the conversation as a user message ahead of that call, and traced as turn_notice kind
+	// "steer" (count and bytes only, never the text). It is also polled once after a final answer: a message
+	// that arrived during that call keeps the run going while turns remain. Nil = no steering.
+	Steer func() []string
+	// SteerApplied, when set, receives the texts that were appended to the conversation (a text returned by
+	// Steer but dropped because the run stopped first is never reported), so the caller can acknowledge a
+	// steer only once the conversation holding it is persisted.
+	SteerApplied func([]string)
 }
 
 // runState is mutated by runTask so the RunTaskWithOptions wrapper can emit
@@ -284,6 +324,16 @@ type runState struct {
 	msgs            []compact.Message
 	lastToolOK      bool
 	toolErrorsTotal int
+}
+
+// addUsage adds one provider response to the run's cumulative usage.
+func (st *runState) addUsage(resp providers.Response) {
+	st.usage.PromptTokens += resp.PromptTokens
+	st.usage.CompletionTokens += resp.OutputTokens
+	st.usage.TotalTokens = st.usage.PromptTokens + st.usage.CompletionTokens
+	st.usage.CacheCreationTokens += resp.CacheCreationTokens
+	st.usage.CacheReadTokens += resp.CacheReadTokens
+	st.usage.ReasoningTokens += resp.ReasoningTokens
 }
 
 // jobIDs merges job IDs from the resumed checkpoint with those started by this process.
@@ -351,7 +401,8 @@ var commandTools = map[string]bool{"run_command": true, "run_script": true, "job
 
 // exposedTools resolves the tool names offered to the model: constraints.tools (or every
 // built-in), minus the tools that could never succeed in this run: the command tools when no
-// command is allowlisted, run_readonly when readonly_commands is not set.
+// command is allowlisted, run_readonly when readonly_commands is not set,
+// fetch_url when no fetch domain is named.
 func exposedTools(requested []string, pol *policy.PolicyConfig) ([]string, error) {
 	schemas, err := tools.FilterSchemas(requested)
 	if err != nil {
@@ -363,6 +414,9 @@ func exposedTools(requested []string, pol *policy.PolicyConfig) ([]string, error
 			continue
 		}
 		if s.Name == "run_readonly" && len(pol.ReadonlyCommands) == 0 {
+			continue
+		}
+		if s.Name == "fetch_url" && (len(pol.FetchDomains) == 0 || pol.PHIMode) { // fetch always refuses under PHI
 			continue
 		}
 		names = append(names, s.Name)
@@ -399,8 +453,10 @@ func RunTaskWithOptions(ctx context.Context, spec TaskSpec, pol *policy.PolicyCo
 		removeScratch(pol.Workspace)
 	}
 	res.SchemaVersion = SchemaVersion
+	res.StopClass, res.Retryable = Classify(res.Status, st.reason)
 	if res.Escalation != nil {
 		res.Escalation.SchemaVersion = SchemaVersion
+		res.Escalation.StopClass, res.Escalation.Retryable = res.StopClass, res.Retryable
 	}
 	res.RunID = st.runID
 	res.Usage = st.usage
@@ -418,6 +474,8 @@ func RunTaskWithOptions(ctx context.Context, spec TaskSpec, pol *policy.PolicyCo
 	done := map[string]any{
 		"t":                 "done",
 		"status":            res.Status,
+		"stop_class":        res.StopClass,
+		"retryable":         res.Retryable,
 		"exit_code":         res.ExitCode,
 		"turns":             res.Turns,
 		"wall_ms":           time.Since(startWall).Milliseconds(),
@@ -486,6 +544,14 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 		return TaskResult{ExitCode: policy.ExitHarnessErr, Status: "harness_error", Output: ocErr.Error()}
 	}
 
+	if !validCompactionMode(spec.Constraints.Compaction) {
+		return TaskResult{
+			ExitCode: policy.ExitHarnessErr,
+			Status:   "harness_error",
+			Output:   fmt.Sprintf("constraints.compaction %q: want %q or %q", spec.Constraints.Compaction, CompactionFold, CompactionSummarize),
+		}
+	}
+
 	maxTurns := spec.Constraints.MaxTurns
 	if maxTurns <= 0 {
 		maxTurns = 8
@@ -499,6 +565,7 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 		}
 	}
 	maxContextTokens := budgets.CompactionAt
+	maxOutput := budgets.MaxOutputTokens
 	if spec.Constraints.DeadlineMs > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(spec.Constraints.DeadlineMs)*time.Millisecond)
@@ -524,6 +591,11 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 		maxTextNudges = max(0, *spec.Constraints.MaxTextToolCallNudges)
 	}
 	textNudges := 0
+	maxEmptyNudges := DefaultEmptyReplyNudges
+	if spec.Constraints.MaxEmptyReplyNudges != nil {
+		maxEmptyNudges = max(0, *spec.Constraints.MaxEmptyReplyNudges)
+	}
+	emptyNudges := 0
 	maxTruncations := DefaultOutputTruncations
 	if spec.Constraints.MaxOutputTruncations != nil {
 		maxTruncations = max(0, *spec.Constraints.MaxOutputTruncations)
@@ -549,6 +621,7 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 		"frozen_prefix_hash": frozenHash[:16],
 		"cloud_eligible":     spec.CloudEligible,
 		"budgets":            budgets.TraceMap(),
+		"open_wrappers":      openWrappersTrace(pol),
 	})
 
 	provName := st.opts.ProviderName
@@ -561,6 +634,18 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 			"attempt": e.Attempt, "wait_s": e.Wait.Seconds(), "retry_after": e.RetryAfter,
 		})
 	})
+
+	ctx = providers.WithSwitchObserver(ctx, func(e providers.SwitchEvent) {
+		ev := map[string]any{"t": "provider_switch", "from": e.From, "to": e.To, "reason": e.Reason}
+		if e.Status != 0 {
+			ev["status"] = e.Status
+		}
+		// The budgets were resolved for the primary: recompute them for the fallback model and keep the
+		// smaller of each, so a small-window fallback is not sent the primary's output cap or context size.
+		maxOutput, maxContextTokens = clampBudgetsOnSwitch(spec, st.opts, prov, e, maxOutput, maxContextTokens, ev)
+		_ = traceWriter.Emit(ev)
+	})
+	ctx = providers.WithSwitchOutputCap(ctx, func() int { return maxOutput })
 
 	for _, name := range spec.Constraints.PassEnv {
 		if policy.IsSecretEnvName(name) {
@@ -580,6 +665,7 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 	defer func() { st.msgs = msgs }()
 
 	compactions := 0
+	summaryOff := false // set once a summary call returns nothing; it is not retried this run
 	unknownStopRetries := 0
 	var lastError string
 	var lastAssistantText string
@@ -639,10 +725,10 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 	warnNoticeSent := false
 	finalNoticeSent := false
 	maxTotal := spec.Constraints.MaxTotalTokens
-	maxOutput := budgets.MaxOutputTokens
 	maxToolCalls := spec.Constraints.MaxToolCallsPerTurn
 	lastProviderPromptTokens := 0
 	lastProviderMsgLen := 0
+	var steerCarry []string
 
 	for turn := startTurn; turn <= maxTurns; turn++ {
 		if ctx.Err() != nil {
@@ -685,6 +771,15 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 			}
 		}
 
+		if st.opts.Steer != nil {
+			add := append(steerCarry, st.opts.Steer()...)
+			steerCarry = nil
+			msgs = appendSteer(msgs, traceWriter, turn, add)
+			if st.opts.SteerApplied != nil && len(add) > 0 {
+				st.opts.SteerApplied(add)
+			}
+		}
+
 		if k := spec.Constraints.KeepToolResults; k > 0 {
 			var elided int
 			msgs, elided = compact.ElideOldToolResults(msgs, k)
@@ -708,6 +803,7 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 
 		// Invariant I3: Pre-send token compaction preserving prefix and initial user prompt
 		var cStats compact.CompactionStats
+		preCompact := msgs
 		msgs, cStats = compact.CompactMessagesWithOptions(prefix, msgs, compact.CompactionOptions{
 			MaxContextTokens: maxContextTokens,
 			KeepRecentMsgs:   4,
@@ -717,14 +813,44 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 		if cStats.Compacted {
 			compactions += cStats.FoldedCount
 			lastProviderPromptTokens = 0
-			_ = traceWriter.Emit(map[string]any{
+			ev := map[string]any{
 				"t":             "compaction",
 				"reason":        "threshold",
+				"mode":          CompactionFold,
 				"tokens_before": cStats.TokensBefore,
 				"tokens_after":  cStats.TokensAfter,
 				"target_tokens": compact.TargetTokensFor(maxContextTokens),
 				"folded":        cStats.FoldedCount,
-			})
+			}
+			if spec.Constraints.Compaction == CompactionSummarize {
+				so := rollingSummary(ctx, prov, prefix, preCompact, msgs, cStats.TokensAfter, maxContextTokens, maxOutput, summaryOff)
+				msgs, cStats.TokensAfter = so.Msgs, so.TokensAfter
+				summaryOff = summaryOff || so.Disable
+				if so.Resp.PromptTokens+so.Resp.OutputTokens > 0 {
+					st.addUsage(so.Resp)
+					ev["summary_prompt_tokens"] = so.Resp.PromptTokens
+					ev["summary_output_tokens"] = so.Resp.OutputTokens
+				}
+				if so.Err != "" {
+					ev["summary_error"] = so.Err
+				}
+				if so.Summarized {
+					ev["mode"] = CompactionSummarize
+				}
+				ev["tokens_after"] = cStats.TokensAfter
+			}
+			_ = traceWriter.Emit(ev)
+			if maxTotal > 0 && st.usage.TotalTokens > maxTotal {
+				st.reason = "max_total_tokens"
+				return TaskResult{
+					ExitCode:    policy.ExitBudget,
+					Status:      "budget_exhausted",
+					Output:      fmt.Sprintf("token budget exceeded: %d > %d", st.usage.TotalTokens, maxTotal),
+					Turns:       turn,
+					PrefixHash:  frozenHash,
+					Compactions: compactions,
+				}
+			}
 		}
 
 		// Invariant I3: still over budget after folding => escalate, never send oversized context.
@@ -791,6 +917,7 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 			_ = traceWriter.Emit(map[string]any{
 				"t":             "compaction",
 				"reason":        "overflow",
+				"mode":          CompactionFold,
 				"tokens_before": oStats.TokensBefore,
 				"tokens_after":  oStats.TokensAfter,
 				"target_tokens": compact.TargetTokensFor(maxContextTokens),
@@ -874,12 +1001,7 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 			stopReason = resp.StopReason
 		}
 
-		st.usage.PromptTokens += resp.PromptTokens
-		st.usage.CompletionTokens += resp.OutputTokens
-		st.usage.TotalTokens = st.usage.PromptTokens + st.usage.CompletionTokens
-		st.usage.CacheCreationTokens += resp.CacheCreationTokens
-		st.usage.CacheReadTokens += resp.CacheReadTokens
-		st.usage.ReasoningTokens += resp.ReasoningTokens
+		st.addUsage(resp)
 		if resp.PromptTokens > 0 {
 			lastProviderPromptTokens = resp.PromptTokens
 			lastProviderMsgLen = len(msgs)
@@ -1025,6 +1147,31 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 					continue
 				}
 			}
+			// An empty reply with no tool call is not a final answer (a thinking model can spend
+			// every output token on thinking): nudge (bounded), then end non-success.
+			if strings.TrimSpace(resp.Content) == "" {
+				if emptyNudges < maxEmptyNudges && turn < maxTurns {
+					emptyNudges++
+					_ = traceWriter.Emit(emptyReplyEvent(turn, emptyNudges, maxEmptyNudges))
+					msgs[len(msgs)-1].Content = emptyReplyPlaceholder
+					msgs = appendPlain(msgs, compact.Message{Role: "user", Content: emptyReplyNotice})
+					continue
+				}
+				return TaskResult{
+					ExitCode:    policy.ExitTaskFail,
+					Status:      "empty_response",
+					Output:      emptyReplyEndMessage,
+					Turns:       turn,
+					PrefixHash:  frozenHash,
+					Compactions: compactions,
+				}
+			}
+			if st.opts.Steer != nil && turn < maxTurns {
+				if more := st.opts.Steer(); len(more) > 0 {
+					steerCarry = more
+					continue
+				}
+			}
 			finalOutput := resp.Content
 			if outCheck != nil {
 				validated, vErr := outCheck.check(resp.Content)
@@ -1080,6 +1227,9 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 				if argv, ok := trace.RedactArgv(traced); ok {
 					callEv["argv"] = argv
 				}
+			}
+			if tc.Name == "fetch_url" {
+				callEv["host"] = tools.FetchHost(tc.Arguments) // host only, never the path or query
 			}
 			_ = traceWriter.Emit(callEv)
 			callKey := tc.Name + "\x00" + argsHash
@@ -1331,4 +1481,12 @@ func resolveMaxOutputTokens(fromSpec int) int {
 		return v
 	}
 	return providers.DefaultMaxOutputTokens
+}
+
+// openWrappersTrace is the effective opened-wrapper set recorded on run_start (never nil).
+func openWrappersTrace(pol *policy.PolicyConfig) []string {
+	if pol == nil || len(pol.OpenWrappers) == 0 {
+		return []string{}
+	}
+	return append([]string(nil), pol.OpenWrappers...)
 }

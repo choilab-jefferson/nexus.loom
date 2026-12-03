@@ -113,11 +113,15 @@ func TestCapabilitiesToolResultCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	cap, _ := m["tool_result_cap"].(map[string]any)
-	if cap["task_key"] != "constraints.max_tool_result_bytes" || cap["flag"] != "--max-tool-result-bytes" || cap["default"] != float64(16384) || cap["min"] != float64(policy.MinToolResultBytes) {
+	if cap["task_key"] != "constraints.max_tool_result_bytes" || cap["flag"] != "--max-tool-result-bytes" || cap["default"] != float64(policy.DefaultToolResultBytes) || cap["min"] != float64(policy.MinToolResultBytes) {
 		t.Fatalf("tool_result_cap = %v", m["tool_result_cap"])
 	}
 	keep, _ := m["keep_tool_results"].(map[string]any)
 	if keep["task_key"] != "constraints.keep_tool_results" || keep["default"] != float64(0) {
 		t.Fatalf("keep_tool_results = %v", m["keep_tool_results"])
+	}
+	comp, _ := m["compaction"].(map[string]any)
+	if comp["task_key"] != "constraints.compaction" || comp["flag"] != "--compaction" || comp["default"] != "fold" {
+		t.Fatalf("compaction = %v", m["compaction"])
 	}
 }

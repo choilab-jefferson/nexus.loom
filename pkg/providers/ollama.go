@@ -15,6 +15,8 @@ import (
 )
 
 // OllamaProvider calls a local Ollama instance (`POST /api/chat`) with fixed num_ctx=32768 and keep_alive=-1.
+// num_predict defaults to OllamaNumCtx (not DefaultMaxOutputTokens, which thinking tokens would exhaust).
+// Ollama reports no separate thinking-token count: eval_count (OutputTokens) already includes thinking.
 type OllamaProvider struct {
 	BaseURL string
 	Model   string
@@ -42,7 +44,7 @@ func NewOllamaProvider(baseURL, model string, phiMode bool) *OllamaProvider {
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		Model:   model,
 		PHIMode: phiMode,
-		Client:  newHTTPClient(),
+		Client:  newOllamaHTTPClient(),
 	}
 }
 
@@ -52,10 +54,6 @@ func (p *OllamaProvider) Chat(ctx context.Context, prefix compact.PrefixHeader, 
 			Reason: fmt.Sprintf("PHI mode prohibits non-local Ollama endpoint %q", p.BaseURL),
 		}
 	}
-	if maxTokens <= 0 {
-		maxTokens = DefaultMaxOutputTokens
-	}
-
 	var wireMsgs []map[string]any
 	wireMsgs = append(wireMsgs, map[string]any{
 		"role":    "system",
@@ -93,17 +91,23 @@ func (p *OllamaProvider) Chat(ctx context.Context, prefix compact.PrefixHeader, 
 		})
 	}
 
+	// num_predict counts thinking tokens, so the generic 8192 default would starve the answer of
+	// a thinking model: with no cap given it is the context size, which still bounds a runaway.
+	if maxTokens <= 0 {
+		maxTokens = OllamaNumCtx
+	}
+	options := map[string]any{
+		"num_ctx":     OllamaNumCtx,
+		"num_predict": maxTokens,
+		"temperature": 0.0,
+	}
 	payload := map[string]any{
 		"model":      p.Model,
 		"messages":   wireMsgs,
 		"tools":      wireTools,
 		"stream":     false,
 		"keep_alive": -1,
-		"options": map[string]any{
-			"num_ctx":     32768,
-			"num_predict": maxTokens,
-			"temperature": 0.0,
-		},
+		"options":    options,
 	}
 
 	body, err := doJSONPost(ctx, p.Client, p.BaseURL+"/api/chat", nil, payload, "")

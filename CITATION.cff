@@ -10,8 +10,8 @@ authors:
 repository-code: "https://github.com/choilab-jefferson/nexus.loom"
 url: "https://qradiomics.com/loom/"
 license: MIT
-version: "0.6.0"
-date-released: "2026-12-01"
+version: "0.6.2"
+date-released: "2026-12-03"
 keywords:
   - ai-agents
   - golang

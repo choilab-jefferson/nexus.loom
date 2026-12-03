@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/choilab-jefferson/nexus.loom/pkg/policy"
 )
 
 var allKeyVars = []string{
@@ -26,11 +28,17 @@ func hermetic(t *testing.T) string {
 	return dir
 }
 
+// writeTokens writes a token file and opts in to it, as --token-file does.
 func writeTokens(t *testing.T, dir, content string) {
 	t.Helper()
-	if err := os.WriteFile(filepath.Join(dir, "tokens.env"), []byte(content), 0o600); err != nil {
+	path := filepath.Join(dir, "tokens.env")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := policy.LoadTokenFile(path); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(policy.ResetTokenFile)
 }
 
 func up() bool   { return true }
@@ -64,6 +72,19 @@ func TestAutoDetectFromTokensFile(t *testing.T) {
 	}
 }
 
+func TestTokensEnvInConfigHomeIsNotReadImplicitly(t *testing.T) {
+	dir := hermetic(t)
+	if err := os.WriteFile(filepath.Join(dir, "tokens.env"), []byte("NEXUS_GEMINI_API_KEY=file-g\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ResolveAPIKey("NEXUS_GEMINI_API_KEY"); got != "" {
+		t.Fatalf("tokens.env must not be read without --token-file, got %q", got)
+	}
+	if _, err := ResolveProviderName("auto", down); err == nil {
+		t.Fatal("auto must not pick a provider from an implicit tokens.env")
+	}
+}
+
 func TestAutoFallsBackToOllamaOnlyIfReachable(t *testing.T) {
 	hermetic(t)
 	if got, err := ResolveProviderName("auto", up); err != nil || got != "ollama" {
@@ -73,7 +94,7 @@ func TestAutoFallsBackToOllamaOnlyIfReachable(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error with nothing configured")
 	}
-	for _, want := range []string{"ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "tokens.env"} {
+	for _, want := range []string{"ANTHROPIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "--token-file"} {
 		if !contains(err.Error(), want) {
 			t.Errorf("error missing %q: %v", want, err)
 		}

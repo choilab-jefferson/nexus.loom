@@ -48,12 +48,15 @@ type jobMeta struct {
 	Started  string   `json:"started"`
 	Ended    string   `json:"ended,omitempty"`
 	TimedOut bool     `json:"timed_out,omitempty"`
+	// RunDir is the nexus-lite job dir; set only in lite mode (NEXUS_LITE_JOBS_ROOT / --jobs-root).
+	RunDir string `json:"run_dir,omitempty"`
 }
 
 type liveJob struct {
 	cmd      *exec.Cmd
 	detached bool
-	dir      string
+	dir      string // legacy: jobs dir; lite: the job's run dir
+	lite     bool
 	done     chan struct{}
 }
 
@@ -186,6 +189,10 @@ func execJobStart(args map[string]any, cfg *policy.PolicyConfig) (string, error)
 	if err != nil {
 		return "", &policy.ViolationError{Reason: fmt.Sprintf("cannot resolve executable %q: %v", argv[0], err)}
 	}
+	detached, _ := args["detach"].(bool)
+	if root := liteRoot(cfg); root != "" {
+		return liteJobStart(root, argv, resolved, wsReal, detached, cfg)
+	}
 	dir, err := jobsDir(cfg)
 	if err != nil {
 		return "", err
@@ -200,11 +207,10 @@ func execJobStart(args map[string]any, cfg *policy.PolicyConfig) (string, error)
 	}
 	defer logf.Close() // the child holds its own duplicate
 
-	detached, _ := args["detach"].(bool)
 	cmd := exec.Command(resolved, argv[1:]...)
 	cmd.Args[0] = argv[0]
 	cmd.Dir = wsReal
-	cmd.Env = scrubSubprocessEnv(os.Environ(), argv[0], cfg.PassEnv...)
+	cmd.Env = scrubSubprocessEnv(os.Environ(), cfg.PassEnv...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stdout = logf
 	cmd.Stderr = logf
@@ -250,16 +256,32 @@ func jobJSON(m *jobMeta) string {
 	return string(raw)
 }
 
+// jobAccess returns the record loader and log path of job id for the active layout.
+func jobAccess(cfg *policy.PolicyConfig, id string) (load func() (*jobMeta, error), logPath string, err error) {
+	if root := liteRoot(cfg); root != "" {
+		runDir, err := liteRunDir(root, id)
+		if err != nil {
+			return nil, "", err
+		}
+		return func() (*jobMeta, error) { return liteLoad(root, id) }, filepath.Join(runDir, "log"), nil
+	}
+	dir, err := jobsDir(cfg)
+	if err != nil {
+		return nil, "", err
+	}
+	return func() (*jobMeta, error) { return loadJob(dir, id) }, filepath.Join(dir, id+".log"), nil
+}
+
 func execJobStatus(args map[string]any, cfg *policy.PolicyConfig) (string, error) {
 	id, err := jobIDArg(args)
 	if err != nil {
 		return "", err
 	}
-	dir, err := jobsDir(cfg)
+	load, _, err := jobAccess(cfg, id)
 	if err != nil {
 		return "", err
 	}
-	m, err := loadJob(dir, id)
+	m, err := load()
 	if err != nil {
 		return "", err
 	}
@@ -307,18 +329,18 @@ func execJobLog(args map[string]any, cfg *policy.PolicyConfig) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dir, err := jobsDir(cfg)
+	load, logPath, err := jobAccess(cfg, id)
 	if err != nil {
 		return "", err
 	}
-	if _, err := loadJob(dir, id); err != nil {
+	if _, err := load(); err != nil {
 		return "", err
 	}
 	n := getInt(args, "tail_n", jobDefaultTail)
 	if n <= 0 {
 		n = jobDefaultTail
 	}
-	return tailLines(filepath.Join(dir, id+".log"), n)
+	return tailLines(logPath, n)
 }
 
 func execJobWait(ctx context.Context, args map[string]any, cfg *policy.PolicyConfig) (string, error) {
@@ -326,7 +348,7 @@ func execJobWait(ctx context.Context, args map[string]any, cfg *policy.PolicyCon
 	if err != nil {
 		return "", err
 	}
-	dir, err := jobsDir(cfg)
+	load, logPath, err := jobAccess(cfg, id)
 	if err != nil {
 		return "", err
 	}
@@ -338,7 +360,7 @@ func execJobWait(ctx context.Context, args map[string]any, cfg *policy.PolicyCon
 	var m *jobMeta
 	timedOut := false
 	for {
-		if m, err = loadJob(dir, id); err != nil {
+		if m, err = load(); err != nil {
 			return "", err
 		}
 		if m.Status != jobStatusRun {
@@ -359,7 +381,7 @@ func execJobWait(ctx context.Context, args map[string]any, cfg *policy.PolicyCon
 	}
 	out := *m
 	out.TimedOut = timedOut
-	tail, _ := tailLines(filepath.Join(dir, id+".log"), jobDefaultTail)
+	tail, _ := tailLines(logPath, jobDefaultTail)
 	return jobJSON(&out) + "\n" + tail, nil
 }
 
@@ -367,6 +389,9 @@ func execJobKill(args map[string]any, cfg *policy.PolicyConfig) (string, error) 
 	id, err := jobIDArg(args)
 	if err != nil {
 		return "", err
+	}
+	if root := liteRoot(cfg); root != "" {
+		return liteJobKill(root, id)
 	}
 	dir, err := jobsDir(cfg)
 	if err != nil {
@@ -414,6 +439,11 @@ func KillAttachedJobs() {
 			continue
 		default:
 		}
+		if lj.lite { // the reaper records the signal death in rc
+			_ = syscall.Kill(-lj.cmd.Process.Pid, syscall.SIGKILL)
+			waits = append(waits, lj.done)
+			continue
+		}
 		if m, err := readJobMeta(lj.dir, id); err == nil && m.Status == jobStatusRun {
 			killJobLocked(lj.dir, m)
 		}
@@ -440,6 +470,9 @@ type JobInfo struct {
 // ListJobs returns the workspace's job records in id order. A job marked running whose process is gone
 // is settled to exited with an unknown exit code, as job_status does. A missing jobs dir is not an error.
 func ListJobs(cfg *policy.PolicyConfig) ([]JobInfo, error) {
+	if root := liteRoot(cfg); root != "" {
+		return liteListJobs(root)
+	}
 	if _, err := os.Stat(filepath.Join(cfg.Workspace, jobsRelDir)); err != nil {
 		return nil, nil
 	}

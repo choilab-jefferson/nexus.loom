@@ -46,7 +46,7 @@ func (p *TypeSafeProvider) Chat(ctx context.Context, prefix compact.PrefixHeader
 		}
 	}
 	if strings.TrimSpace(p.APIKey) == "" {
-		return Response{}, fmt.Errorf("TYPESAFE_API_KEY is not set in the environment (or the optional Nexus token file ~/.config/nexus/tokens.env)")
+		return Response{}, fmt.Errorf("TYPESAFE_API_KEY is not set in the environment (or in the file given with --token-file)")
 	}
 
 	stateParts := []string{prefix.RenderSystemBlock()}

@@ -49,7 +49,7 @@ func (p *GeminiProvider) Chat(ctx context.Context, prefix compact.PrefixHeader, 
 		}
 	}
 	if strings.TrimSpace(p.APIKey) == "" {
-		return Response{}, fmt.Errorf("GEMINI_API_KEY, GOOGLE_API_KEY or NEXUS_GEMINI_API_KEY is not set in the environment (or the optional Nexus token file ~/.config/nexus/tokens.env)")
+		return Response{}, fmt.Errorf("GEMINI_API_KEY, GOOGLE_API_KEY or NEXUS_GEMINI_API_KEY is not set in the environment (or in the file given with --token-file)")
 	}
 	cleanModel := strings.TrimPrefix(p.Model, "models/")
 	endpoint := fmt.Sprintf("%s/v1beta/models/%s:generateContent", p.BaseURL, cleanModel)
@@ -170,7 +170,7 @@ func (p *GoogleAgentPlatformProvider) Chat(ctx context.Context, prefix compact.P
 		}
 	}
 	if strings.TrimSpace(p.APIKey) == "" {
-		return Response{}, fmt.Errorf("NEXUS_GOOGLE_AGENT_API_KEY is not set in the environment (or the optional Nexus token file ~/.config/nexus/tokens.env)")
+		return Response{}, fmt.Errorf("NEXUS_GOOGLE_AGENT_API_KEY is not set in the environment (or in the file given with --token-file)")
 	}
 	endpoint, err := p.EndpointURL()
 	if err != nil {

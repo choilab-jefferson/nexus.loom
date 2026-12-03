@@ -365,10 +365,16 @@ func TestServeCrashMidTurnThenResume(t *testing.T) {
 	if d["status"] != "interrupted" || d["exit_code"] != float64(130) {
 		t.Fatalf("interrupted result %v", d)
 	}
+	// recoverInflight emits the result, then acks, then clears the marker: poll for both.
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if st, _ = r.host.ReadState(r.name); st["inflight"] == nil && r.unackedFor(r.name) == 0 {
+			break
+		}
+	}
 	if n := r.unackedFor(r.name); n != 0 {
 		t.Fatalf("interrupted task must be acked, %d", n)
 	}
-	if st, _ := r.host.ReadState(r.name); st["inflight"] != nil {
+	if st["inflight"] != nil {
 		t.Fatalf("inflight not cleared: %v", st)
 	}
 	// The turn is not re-run on its own.
@@ -697,7 +703,7 @@ func TestCapabilitiesLoopMode(t *testing.T) {
 	for _, k := range kinds {
 		have[k] = true
 	}
-	for _, k := range []string{"loom.task", "loom.prompt", "loom.inject", "loom.extract", "loom.stop", "loom.resume", "dm", "loom.result", "loom.extracted", "loom.state", "job"} {
+	for _, k := range []string{"loom.task", "loom.prompt", "loom.inject", "loom.extract", "loom.stop", "loom.resume", "loom.steer", "loom.followup", "dm", "loom.result", "loom.extracted", "loom.state", "job"} {
 		if !have[k] {
 			t.Errorf("kind %s not advertised", k)
 		}

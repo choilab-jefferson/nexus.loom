@@ -63,7 +63,7 @@ The process exit code equals `exit_code`. Key off `exit_code`; `status` is an op
 
 ## 5. Trace events (`--trace run.jsonl`)
 
-One JSON object per line, file mode 0600, append-only; every event carries `schema_version` and `t` (`pkg/trace/trace.go`, contract section 4). Event types: `run_start`, `turn_start`, `provider_retry`, `compaction`, `compaction_reinject`, `stop`, `tool_call`, `tool_result`, `policy_violation_recovered`, `escalation_required`, `checkpoint`, `turn_notice`, `done`. Exactly one `done` is written on every exit path. Argument values are never traced, only `args_hash` (plus a redacted `argv` for command tools). Ignore unknown `t` values.
+One JSON object per line, file mode 0600, append-only; every event carries `schema_version` and `t` (`pkg/trace/trace.go`, contract section 4). Event types: `run_start`, `turn_start`, `provider_retry`, `provider_switch`, `compaction`, `compaction_reinject`, `stop`, `tool_call`, `tool_result`, `policy_violation_recovered`, `escalation_required`, `checkpoint`, `turn_notice`, `done`. Exactly one `done` is written on every exit path. Argument values are never traced, only `args_hash` (plus a redacted `argv` for command tools). Ignore unknown `t` values.
 
 Two events matter most for a harness:
 

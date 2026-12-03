@@ -61,6 +61,11 @@ type Message struct {
 	// placeholder. Tracked by flag, never by content prefix, so tool output that happens
 	// to start with a placeholder prefix is still reduced.
 	Elided bool `json:"elided,omitempty"`
+
+	// Summary marks the engine-written rolling summary of folded tool results (--compaction
+	// summarize). Tracked by flag, never by content prefix, so a seed, steer or tool output
+	// that starts with the summary header is never taken for the summary.
+	Summary bool `json:"summary,omitempty"`
 }
 
 // CompactionStats reports token usage before and after pre-send compaction (Invariant I3).

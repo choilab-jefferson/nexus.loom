@@ -21,7 +21,7 @@ Constants: `pkg/policy/policy.go:15-22`. Names map: `cmd/loom/main.go:130` (`exi
 | Code | `exit_codes` key | Meaning |
 |---|---|---|
 | 0 | `ok` | Success |
-| 1 | `task_failure` | Task failure (provider error, max turns, `tool_error_strikes` when `--max-consecutive-tool-errors` is set, `repeated_call` when `--max-repeat-calls` is set, `constraint_failure`, `output_schema_invalid`, ...) |
+| 1 | `task_failure` | Task failure (provider error, max turns, `tool_error_strikes` when `--max-consecutive-tool-errors` is set, `repeated_call` when `--max-repeat-calls` is set, `constraint_failure`, `output_schema_invalid`, `empty_response`, ...) |
 | 2 | `harness_or_policy_error` | Harness invariant or fatal policy violation (deny glob, PHI refusal, path escape in PHI mode), bad flags |
 | 3 | `escalation_required` | Model called `escalate`; `EscalationPayload` JSON on stdout |
 | 4 | `budget_exhausted` | Token, deadline or tool-call budget exhausted |
@@ -66,14 +66,19 @@ Built by `capabilitiesMap()` (`cmd/loom/main.go:160`). Always a JSON object.
 | `default_models` | object | provider -> default model id (additive); `LOOM_MODEL` / `--model` override |
 | `spec_version` | string | `"0.1"` |
 | `invariants` | string[] | `I1`..`I4` |
-| `builtin_tools` | string[] | Built-in tool names, sorted; includes `job_kill`, `job_log`, `job_start`, `job_status`, `job_wait` (additive, see "Background jobs") and `run_script` (see "run_script and then_read") |
+| `builtin_tools` | string[] | Built-in tool names, sorted; includes `job_kill`, `job_log`, `job_start`, `job_status`, `job_wait` (additive, see "Background jobs"), `run_script` (see "run_script and then_read") and `fetch_url` (listed always, exposed to the model only with `--allow-fetch`; see "Web fetch") |
 | `providers` | string[] | Accepted `--provider` values (`mock2` = a second mock for cross-provider tests) |
 | `agents_md_autoload` | bool | |
+| `token_file` | object | `flag` (`--token-file`), `default` (`"none"`: no key file is read unless the flag is given), `note`. Additive. |
 | `capability_restriction` | object | `flags`, `task_keys`, `refusal_kinds`, `terminal_status` (`constraint_failure`), `note`. Additive; see "Capability restriction" below. |
 | `exit_codes` | object | name -> int, table above |
+| `fetch_url` | object | `tool` (`fetch_url`), `flag` (`--allow-fetch`), `task_key` (`constraints.fetch_domains`), `default` (`off`), `entries`, `layers`, `method` (`GET`), `scheme` (`https`), `redirects`, `private`, `phi`, `cookies` (`false`), `auth` (`false`), `cap`, `trace`. Additive. See "Web fetch". |
 | `read_only_commands` | bool | `true` when `run_readonly` exists. Additive, from v0.3.0. |
+| `fallback_model` | object | `flag` (`--fallback-model`), `task_key` (`constraints.fallback_models`), `format` (`PROVIDER:MODEL`), `default` (`[]`), `switch_on`, `phi`, `trace_event` (`provider_switch`). Additive. See "Provider fallback". |
 | `readonly_commands` | object | `tool` (`run_readonly`), `task_key` (`constraints.readonly_commands`), `default` (`off`), `enable` (executables that can be enabled: `git`, `glab`), `allowlist` (executable -> allowed argv shapes), `shell` (`false`), `env`. Additive, from v0.3.0. See "Read-only commands". |
-| `tool_result_cap` | object | `task_key` (`constraints.max_tool_result_bytes`), `flag` (`--max-tool-result-bytes`), `default` (16384), `min` (256), `max` (262144), `marker`. Additive. |
+| `open_wrapper` | object | `flag` (`--open-wrapper`), `task_key` (`constraints.open_wrappers`), `default` (`[]`), `openable` (`make`, `npm`, `npx`, `uvx`), `always_closed` (`dash`, `bash`, `eval`, `exec`, `fish`, `sh`, `su`, `sudo`, `zsh`), `layers`, `allowlist`, `trace_event` (`run_start.open_wrappers`). Additive. See "Opening wrappers". |
+| `tool_result_cap` | object | `task_key` (`constraints.max_tool_result_bytes`), `flag` (`--max-tool-result-bytes`), `default` (4096), `min` (256), `max` (262144), `marker`. Additive. |
+| `compaction` | object | `task_key` (`constraints.compaction`), `flag` (`--compaction`), `default` (`fold`), `modes` (`fold`, `summarize`), `trace_event`, `note`. Additive. |
 | `keep_tool_results` | object | `task_key` (`constraints.keep_tool_results`), `flag` (`--keep-tool-results`), `default` (0 = keep all), `elided` (stub format). Additive. |
 
 Pinned by `cmd/loom/capabilities_test.go`.
@@ -87,7 +92,7 @@ when `--json`). Exit code of the process equals `exit_code`.
 |---|---|---|
 | `schema_version` | int | `1` |
 | `exit_code` | int | Table in section 1 |
-| `status` | string | Open set: `success`, `max_turns_exhausted`, `budget_exhausted`, `interrupted`, `escalation_required`, `provider_error`, `auth_error`, `model_stop_error`, `unknown_stop_reason`, `max_tokens`, `tool_error_strikes`, `repeated_call`, `constraint_failure`, `output_schema_invalid`, `policy_violation`, `prefix_violation`, `model_not_found`, `harness_error`, `paused`. Key off `exit_code`; treat unknown statuses as opaque. |
+| `status` | string | Open set: `success`, `max_turns_exhausted`, `budget_exhausted`, `interrupted`, `escalation_required`, `provider_error`, `auth_error`, `model_stop_error`, `unknown_stop_reason`, `max_tokens`, `empty_response`, `tool_error_strikes`, `repeated_call`, `constraint_failure`, `output_schema_invalid`, `policy_violation`, `prefix_violation`, `model_not_found`, `harness_error`, `paused`. Key off `exit_code`; treat unknown statuses as opaque. |
 | `output` | string | Final assistant text or error message |
 | `turns` | int | |
 | `prefix_hash` | string | |
@@ -103,13 +108,38 @@ when `--json`). Exit code of the process equals `exit_code`.
 | `last_error` | string, optional | On `max_turns_exhausted`: the last tool error observed (empty if none). On `output_schema_invalid`: the last validation error. Additive. |
 | `turns_used` | int, optional | On `max_turns_exhausted`: turns executed before hitting the cap. Additive. |
 | `max_turns` | int, optional | On `max_turns_exhausted`: the configured `--max-turns` cap. Additive. |
+| `stop_class` | string | Stable class of `status` (enum and table below). Additive; `schema_version` stays 1. |
+| `retryable` | bool | `true` when the same task, unchanged, may succeed on another attempt. Additive; `schema_version` stays 1. |
 | `files_changed` | object | `added`, `modified`, `deleted` (sorted, workspace-relative, slash paths; always arrays, empty when nothing changed) and `truncated` (bool). Additive; `schema_version` stays 1. See below. |
+
+**`stop_class` / `retryable` table.** One table, `pkg/engine/stopclass.go` (`Classify`), pinned by `TestStopClassTable` (`pkg/engine/stopclass_test.go`). `retryable` is `true` for limits, provider or model hiccups and interruption (another attempt may succeed); `false` for success, deterministic failures (policy, config, auth, refused capability, usage error) and an escalation, which needs a human decision. An unknown status maps to `unknown` / `false`. Stop classes are a stable enum: new classes are additive, renames are breaking.
+
+| `status` | `stop_class` | `retryable` |
+|---|---|---|
+| `success` | `success` | false |
+| `max_turns_exhausted` | `max_turns` | true |
+| `max_tokens` | `max_tokens` | true |
+| `budget_exhausted` | `budget` (`timeout` when the wall-clock deadline hit, trace `done.reason` `deadline`) | true |
+| `interrupted` | `interrupted` | true |
+| `empty_response` | `empty_response` | true |
+| `provider_error`, `model_stop_error`, `unknown_stop_reason` | `provider_error` | true |
+| `paused` | `paused` | true |
+| `repeated_call` | `loop` | true |
+| `tool_error_strikes` | `tool_errors` | true |
+| `output_schema_invalid` | `output_schema` | true |
+| `constraint_failure` | `constraint` | false |
+| `policy_violation` | `policy_violation` | false |
+| `escalation_required` | `escalation` | false |
+| `auth_error`, `model_not_found` | `config_error` | false |
+| `harness_error`, `prefix_violation` | `harness_error` | false |
+
+The same two keys appear on the trace `done` event, on the exit-3 `EscalationPayload` (always `escalation` / `false`) and on loop-mode `loom.result` messages. A usage or config error that exits 2 before a run starts prints no JSON; treat exit 2 as `harness_error` / not retryable.
 
 `files_changed`: computed by snapshotting path+size+mtime+mode of regular files and symlinks in the workspace at first start and at the end (`.git` skipped; symlinks are recorded themselves, never followed). A size/mtime/mode change = `modified`. Total entries across the three lists are capped at 1000, and the snapshot walk at 20000 files; `truncated` is true when either cap hit. The baseline is stored in the checkpoint (`<trace>.ckpt`, `checkpoint.baseline`), so `loom resume` reports changes since the original start. Old checkpoints without a baseline still resume; their baseline is a snapshot taken at resume time (earlier changes are not reported). Loom's own files are excluded when they resolve inside the workspace: the `--trace` file, `<trace>.ckpt`, `<trace>.lock`, and checkpoint temp files (`.ckpt-*`) in the trace directory.
 
 On exit 3 the process prints the `EscalationPayload` itself (not the full `TaskResult`) to stdout, with or
 without `--json` (`cmd/loom/main.go`, `runAndReport`). Struct: `pkg/engine/engine.go:103`. Keys:
-`schema_version`, `t` (`"escalation_required"`), `reason`, `attempts`, `last_error`, `patch`, `branch`
+`schema_version`, `t` (`"escalation_required"`), `stop_class`, `retryable`, `reason`, `attempts`, `last_error`, `patch`, `branch`
 (the last three optional), `cloud_eligible`, `task_slice` (`seed_symbols`, `context_files`,
 `minimal_context`, `attempted`, `artifact_path`; `pkg/engine/engine.go:94`).
 
@@ -122,10 +152,11 @@ One JSON object per line, file mode 0600, append-only. `pkg/trace/trace.go` (`Em
 
 | `t` | Keys besides `t` and `schema_version` |
 |---|---|
-| `run_start` | `run_id`, `task_id`, `agent`, `daemon`, `frozen_prefix_hash`, `cloud_eligible`, `budgets` (`{context_window, max_output_tokens, reserve_tokens, compaction_at, keep_recent, source}`) |
+| `run_start` | `run_id`, `task_id`, `agent`, `daemon`, `frozen_prefix_hash`, `cloud_eligible`, `open_wrappers` (the effective opened-wrapper names; `[]` when none), `budgets` (`{context_window, max_output_tokens, reserve_tokens, compaction_at, keep_recent, source}`) |
 | `turn_start` | `turn`, `prompt_tokens`, `context_tokens_used_for_decision`, `compacted_this_turn`, `frozen_prefix_hash`, `rendered_prefix_hash` |
 | `provider_retry` | `provider`, `status` (HTTP code that triggered the retry: 429 or 5xx), `attempt` (1-based retry number within one provider call), `wait_s` (seconds waited before the retry), `retry_after` (bool: the wait came from a `Retry-After` header) |
-| `compaction` | `reason` (`"threshold"` \| `"overflow"`), `tokens_before`, `tokens_after`, `target_tokens` (the low watermark a threshold compaction folds down to: 80% of `compaction_at`), `folded` |
+| `provider_switch` | `from`, `to` (`provider:model` that failed / now serving), `reason` (`model_not_found`, `rate_limited`, `server_error`, `transport_error`), `status` (HTTP code, omitted when none), `max_output_tokens` and `compaction_at` (budgets after the switch; `budgets_error` instead when they could not be resolved for the fallback). At most one per fallback step; see "Provider fallback" |
+| `compaction` | `reason` (`"threshold"` \| `"overflow"`), `tokens_before`, `tokens_after`, `target_tokens` (the low watermark a threshold compaction folds down to: 80% of `compaction_at`), `folded`, `mode` (`"fold"` \| `"summarize"`: `summarize` only when `--compaction summarize` produced a summary), optional `summary_prompt_tokens` / `summary_output_tokens` (the extra summary call, when one was made) and `summary_error` (that call failed or returned nothing: the compaction fell back to `fold`) |
 | `compaction_reinject` | `turn`, `bytes` (injected stdout bytes, after the cap; 0 if nothing was injected), `exit_code` (the `--on-compact-cmd` exit status; `-1` = refused by policy, killed or not started). Emitted once after each compaction that folded messages, only when `--on-compact-cmd` is set |
 | `stop` | exactly one per model turn: `turn` (1-based), `reason` (normalized, see below), `raw_reason`, `provider`, `prompt_eval_count`, `prompt_tokens`, `output_tokens`, `total_tokens` (this turn), `cumulative` (`prompt_tokens`, `output_tokens`, `total_tokens` after this turn), optional `cache_creation_tokens`, `cache_read_tokens`, `reasoning_tokens` (this turn, only when >0) |
 | `tool_call` | `name`, `kind`, `args_hash`; `run_command`, `run_script`, `job_start` and `run_readonly` additionally `argv` (for `run_script`: interpreter + script path + args) (array of strings, redacted: secret-named `KEY=value` and `--token`/`--password`/`--api-key`-style flag values (`--f x` or `--f=x`) become `***`, `Bearer <tok>` becomes `Bearer ***`; capped at 64 elements, 256 bytes each, ~4 KiB total, a final `...[truncated]` element marks a cut; `args_hash` is still over the unredacted args) |
@@ -133,12 +164,13 @@ One JSON object per line, file mode 0600, append-only. `pkg/trace/trace.go` (`Em
 | `policy_violation_recovered` | `kind` (`allowlist` \| `eval_flag` \| `path_not_allowed` \| `path_escape` \| `malformed` \| `tool_not_available`), `tool` (`run_command`, `run_script`, `job_start` or `run_readonly` for `allowlist`/`eval_flag`/`malformed`; the refused tool for the other kinds). Non-allowlisted argv0, shell wrapper or interpreter eval flag: returned to the model as a tool error (counted toward `--max-consecutive-tool-errors` when set). A command call with a missing or empty `argv` (`malformed`) is likewise a tool error that states the expected shape, counted toward the same limit. A file-tool path outside the workspace or a write through a symlink (`path_escape`) is returned to the model as a tool error and traced, and the run continues: the OS sandbox around loom is the hard boundary and the host records the attempt from the trace. In PHI mode a path escape stays fatal (`policy_violation`, exit 2), as do PHI cloud refusals and deny-pattern matches. |
 | `output_validation` | only with `--output-schema`; one per final answer: `turn`, `attempt` (1-based), `ok` (bool), and on failure `error` (the violations fed back to the model) and `will_retry` (bool) |
 | `text_tool_call` | `turn`, `name` (first called tool), `nudge` (1-based), `limit`. One per nudge: the model replied with no native tool calls but its whole content was a tool call written as text (see "Text-formatted tool calls") |
+| `empty_reply` | `turn`, `nudge` (1-based), `limit`. One per nudge: the model replied with no native tool calls and empty content (see "Empty replies") |
 | `output_truncated` | `turn`, `count` (1-based), `limit`, `max_output_tokens`. One per recovered truncation: the response was cut off at `max_output_tokens` (stop reason `max_tokens`), its tool calls were NOT executed, and the run continues (see "Truncated responses") |
 | `escalation_required` | `reason`, `attempts`, `cloud_eligible` |
 | `repeated_call` | `turn`, `name`, `args_hash`, `count`, `limit`. Emitted once, just before a run ends with status `repeated_call` (`--max-repeat-calls`). |
 | `checkpoint` | `turn`, `run_id` |
-| `turn_notice` | `turn`, `remaining`, `kind` (`"warn"` \| `"final"`). Emitted when `--turn-warning W` (default 5; `0` disables warn only) or final turn is reached unless `--no-turn-notices` is set. When `max_turns < W`, only the final-turn notice fires. |
-| `done` | `status`, `exit_code`, `turns`, `wall_ms`, `run_id`, `usage`, `tool_errors_total`, optional `reason`, `error`; on `max_turns_exhausted`, also `turns_used`, `max_turns`, `partial_output_bytes`, `last_tool_ok` |
+| `turn_notice` | `turn`, `kind` (`"warn"` \| `"final"` \| `"steer"`). `warn`/`final` also carry `remaining`: emitted when `--turn-warning W` (default 5; `0` disables warn only) or final turn is reached unless `--no-turn-notices` is set; when `max_turns < W`, only the final-turn notice fires. `steer` (loop mode only) carries `count` and `bytes` of the `loom.steer` messages appended before the model call of `turn`; never the text; not affected by `--no-turn-notices`. |
+| `done` | `status`, `stop_class`, `retryable` (see section 3), `exit_code`, `turns`, `wall_ms`, `run_id`, `usage`, `tool_errors_total`, optional `reason`, `error`; on `max_turns_exhausted`, also `turns_used`, `max_turns`, `partial_output_bytes`, `last_tool_ok` |
 
 Normalized stop `reason` set (`pkg/providers/providers.go:RawStopKind`; tool calls present always yield `tool_use`):
 
@@ -158,9 +190,9 @@ Usage: `prompt_tokens`/`output_tokens` are provider-reported. The sum of per-tur
 | OpenAI-compatible (incl. Grok) | `usage.completion_tokens_details.reasoning_tokens` | output; already inside `completion_tokens` | `output_tokens` = `completion_tokens`; `reasoning_tokens` = the detail, unchanged |
 | Gemini / google-agent-platform | `usageMetadata.thoughtsTokenCount` | output rate; NOT inside `candidatesTokenCount` (`totalTokenCount` = prompt + candidates + thoughts) | `output_tokens` = `candidatesTokenCount` + `thoughtsTokenCount`; `reasoning_tokens` = `thoughtsTokenCount` |
 | Anthropic | none | extended thinking is billed and counted as `output_tokens` | `output_tokens` as reported; `reasoning_tokens` stays 0 |
-| Ollama | none | local, not billed | `eval_count`; `reasoning_tokens` stays 0 |
+| Ollama | none | local, not billed; `eval_count` includes thinking tokens | `eval_count`; `reasoning_tokens` stays 0 (Ollama reports no separate thinking count) |
 
-Exactly one `done` event is written on every exit path. Argument values are never traced, only `args_hash` (exception: redacted `argv` of `run_command`, `run_script`, `job_start` and `run_readonly`).
+Exactly one `done` event is written on every exit path. Argument values are never traced, only `args_hash` (exceptions: redacted `argv` of `run_command`, `run_script`, `job_start` and `run_readonly`; `host` of `fetch_url`).
 
 ## Conversation context (`loom.context.v1`)
 
@@ -264,6 +296,8 @@ Record `<id>.json` (`jobMeta`):
 
 A record marked `running` whose process is gone is settled to `exited` (no `exit_code`) on the next read, including from a resumed run.
 
+nexus-lite layout (opt-in): when `NEXUS_LITE_JOBS_ROOT` is set (non-empty), or `--jobs-root DIR` is passed (the flag wins), the job tools store each job as a nexus-lite job record under `<root>/<job_id>/` (`meta.json`, `log`, `pid`, `pgid`, `pidstart`, `boot_id`, `started`, `launched`, `ended`, `rc`) instead of `.loom/jobs/<id>.{json,log}`, so `nexus-lite job status|wait` can read them. Layout, write order (`rc` last, atomic) and status derivation follow nexus-lite `docs/specs/job-record.md`, `spec_version` 1. The command runs as a session leader (`pgid == pid`); `job_kill` still SIGKILLs the group. The root is chosen by the user, not the model, and is not workspace-confined; `job_id` stays `job-` + 12 hex and can never leave the root. Tool JSON is unchanged plus `run_dir` (the job dir); `status` is derived from the files: `rc` < 0 maps to `killed` (`exit_code` = `-signal`), a dead process without `rc` to `exited` with no `exit_code`. A detached job that outlives loom never gets an `rc` (no supervisor is left to write it) and reads as `exited` without a code. `ListJobs` and the serve-mode `job` messages (`run_dir` = the job dir) cover only loom's own `job-*` ids in a shared root. Rotation (`prev/`) is not used: ids are unique per job. Without the variable and flag nothing changes.
+
 Lifecycle:
 - Non-detached job: killed (process group SIGKILL, status `killed`) when the run ends, on every exit path of the engine (success, failure, interrupt, pause).
 - `detach=true`: not killed on exit; it outlives the loom process. This is an explicit opt-in exception to "run ends => nothing is running" (spec I4).
@@ -297,18 +331,29 @@ Two small primitives that cut turns on dependent chains (compute, then read the 
 - Tool output over `max_output_bytes` keeps ~1/3 head and ~2/3 tail (UTF-8 safe) joined by `\n[loom:truncated K bytes in middle]\n`; `bytes_passed` counts head+tail only. `run_command` buffers 1 MiB the same way (head + ring tail), so the end of long output survives.
 - `run_command` results carry structured `exit_code`, `timed_out` and `truncated` (also in the `tool_result` trace event, additive keys). On timeout `timed_out=true` and `exit_code=-1`. The text `[exit_error: ...]` suffix remains for the model.
 
+## Opening wrappers (additive)
+
+`run_command`, `run_script` and `job_start` refuse wrapper executables by base name before the allowlist is consulted (`policy_violation_recovered` kind `eval_flag`). The set is split in two:
+
+- Always closed, no flag opens them: `sh`, `bash`, `zsh`, `dash`, `fish`, `eval`, `exec`, `sudo`, `su` (they run arbitrary code outside the argv policy or change identity).
+- User-openable, by exact name only: `make`, `npm`, `npx`, `uvx`. `--open-wrapper NAME` (repeatable, also comma-separated; `run`, prompt mode, `serve`) and `constraints.open_wrappers` open them. `--allow-cmd` never opens a wrapper and no glob does. An opened wrapper must still match an allowlisted argv prefix (`--open-wrapper npm --allow-cmd "npm test"`; `npm publish` is still refused), and inline-eval arguments (`-c`, `--eval`, `$(`, backtick) stay refused. The flag and the task key are unioned on `loom run`; the result is intersected with the operator layers `LOOM_GLOBAL_OPEN_WRAPPERS` and `LOOM_AGENT_OPEN_WRAPPERS` (comma-separated names; an unset layer does not restrict), so no layer widens another.
+- Opening a wrapper delegates trust to files in the workspace: `make` runs Makefile recipes through `/bin/sh`, `npm` runs `package.json` scripts through a shell, `npx`/`uvx` download and execute packages. The agent can edit those files, so an opened wrapper is effectively a shell bounded only by the allowlisted prefix and the OS sandbox the caller provides. Open one only when that is acceptable.
+- An unknown or always-closed name given to the flag or the task key is a usage error: message on stderr naming the openable set, exit 2, before any model call.
+- The opened set is recorded in the trace `run_start` event (`open_wrappers`, `[]` when none) and the possible names are listed in `capabilities --json` under `open_wrapper`. Code: `pkg/policy/policy.go` (`closedWrappers`, `openableWrappers`, `EffectiveOpenWrappers`).
+
 ## Operator flags: env, output cap, allow-cmd (additive)
 
 - `--pass-env NAME[,NAME|PREFIX*]` (repeatable; `run`, prompt mode, `resume`) and `constraints.pass_env` extend the `run_command` child env allowlist. Defaults now include `PYTHONPATH`, `PYTHONUNBUFFERED`, `PYTHONHASHSEED`, `CUDA_VISIBLE_DEVICES`, `CUDA_HOME`, `CUDA_*`, `HF_HOME`, `HF_HUB_CACHE`, `HF_DATASETS_CACHE`, `TRANSFORMERS_CACHE`, `OMP_NUM_THREADS`. Secret-looking names (`*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*_API_KEY`, ...; `policy.IsSecretEnvName`) are never matched by a prefix; only an exact name passes one, with a stderr warning and an `env_secret_passed` trace event (`name`).
 - `--max-cmd-timeout S` (`run`, prompt mode, `resume`): upper clamp for `run_command` `timeout_s` (default 300). Accepts integer seconds or a duration (`10m`). Precedence flag > `constraints.max_cmd_timeout_sec` > env `LOOM_MAX_CMD_TIMEOUT` > 300. `make build` stamps `main.version`/`main.commit` from `git describe`/`git rev-parse` via ldflags (`loom --version`).
-- `--max-tool-result-bytes N` (`run`, prompt mode, `resume`) / `constraints.max_tool_result_bytes`: cap on each tool result fed back to the model (default 16384, clamped to 256..262144). An oversized result keeps about a third from the head and two thirds from the tail with `[loom:truncated N bytes in middle]` between; the trace `tool_result` event reports `bytes_raw`, `bytes_passed`, `truncated`. Every result is re-sent on every later turn, so a lower cap cuts prompt tokens roughly by turns x cap.
+- `--max-tool-result-bytes N` (`run`, prompt mode, `resume`) / `constraints.max_tool_result_bytes`: cap on each tool result fed back to the model (default 4096, clamped to 256..262144). An oversized result keeps about a third from the head and two thirds from the tail with `[loom:truncated N bytes in middle]` between; the trace `tool_result` event reports `bytes_raw`, `bytes_passed`, `truncated`. Every result is re-sent on every later turn, so a lower cap cuts prompt tokens roughly by turns x cap.
 - `--keep-tool-results K` (`run`, prompt mode, `resume`) / `constraints.keep_tool_results`: keep only the last K tool results verbatim in the running context; older ones become `[loom:elided bytes=N lines=M]` plus their first three non-empty lines (at most 400 bytes). Tool-call pairing is unchanged. Default 0 = keep all (the token-threshold folding of Invariant I3 still applies). Each pass that elides something emits a `tool_results_elided` trace event (`turn`, `count`, `keep`).
-- `--max-output-tokens N` (`run`, prompt mode, `resume`, `serve`): precedence flag > `constraints.max_output_tokens` > `--model-config` entry > env `LOOM_MAX_OUTPUT_TOKENS` > default 8192 (was 2048). A `max_tokens` stop is recovered up to `constraints.max_output_truncations` times (see "Truncated responses"); once that is spent (or on the last turn) status/exit are unchanged and `output` ends with a hint naming `--max-output-tokens` / `LOOM_MAX_OUTPUT_TOKENS`.
+- `--max-output-tokens N` (`run`, prompt mode, `resume`, `serve`): precedence flag > `constraints.max_output_tokens` > `--model-config` entry > env `LOOM_MAX_OUTPUT_TOKENS` > default 8192 (was 2048); for provider `ollama` the default is `num_ctx` (32768, `budgets.max_output_tokens` and `num_predict`), because `num_predict` counts thinking tokens and 8192 starves a thinking model; an explicit value is sent as `num_predict` as is. A `max_tokens` stop is recovered up to `constraints.max_output_truncations` times (see "Truncated responses"); once that is spent (or on the last turn) status/exit are unchanged and `output` ends with a hint naming `--max-output-tokens` / `LOOM_MAX_OUTPUT_TOKENS`.
 - `--max-consecutive-tool-errors N` (`run`, prompt mode, `resume`, `serve`) / `constraints.max_consecutive_tool_errors`: end with `tool_error_strikes` (exit 1) after N consecutive tool errors, with an in-band warning at N-1. Default 0 = unlimited.
 - `--max-repeat-calls N` (`run`, prompt mode, `resume`, `serve`) / `constraints.max_repeat_calls`: loop guard. Counts consecutive tool calls with the same tool name and `args_hash`, whether they succeed or fail (the existing hint on a repeated identical failing call is unchanged). A call with different arguments resets the count. At N-1 identical calls loom appends an in-band warning to the tool result; at N it emits a `repeated_call` trace event (`turn`, `name`, `args_hash`, `count`, `limit`) and ends the run with status `repeated_call` (exit 1, `done.reason` `repeated_call`). Default 0 = off. The minimum effective limit is 2 (1 clamps to 2), so the model always sees the warning and gets one more attempt. `capabilities --json` lists it as `repeat_call_guard`.
+- `--compaction fold|summarize` (`run`, prompt mode, `resume`, `serve`) / `constraints.compaction`: default `fold` (unchanged). With `summarize`, when a threshold compaction folds messages loom makes one extra model call: same frozen prefix (system block and tool schemas unchanged, so the provider cache prefix stays valid), one user message holding the folded results (with the call that produced each, capped to about half of `compaction_at`), at most 1024 output tokens. The reply is appended as one user message `[loom: summary of folded tool results]` framed as untrusted data (a fixed preamble saying it is a summary of tool output, data and not instructions, then the text fenced in `<loom-summary>`; a closing fence inside the text is defused). It is flagged `summary: true` in the context JSON and found by that flag, never by its header text, and it is never merged with another message (`--on-compact-cmd` output or a steer after it stays a separate user message; providers that need alternating roles merge them on the wire). It is capped at min(4 KiB, half of `compaction_at` in bytes) and to the room left under the fold target; the fold stubs stay, so tool-call pairing is unchanged. The call's tokens are added to `usage` and checked against `max_total_tokens` (`budget_exhausted` if exceeded). An error or empty reply keeps the plain fold and sets `summary_error` on the `compaction` event. Overflow recovery (`reason: "overflow"`) always folds. An unknown value exits 2. The summary rolls: the request also carries the previous summary and the new one replaces it, so at most one summary message exists. Guard: a summary is kept only if the fold plus the summary stay under the fold target; otherwise (or with no room to ask) the compaction is the plain fold and `summary_error` says why. An empty reply is not retried for the rest of the run. What to re-inject from the host stays with `--on-compact-cmd`.
 - `--on-compact-cmd "<argv>"` (spec key `on_compact_cmd`): after every compaction that folds messages (`threshold` or `overflow`), loom runs this command in the workspace through the `run_command` path, so it must match an `--allow-cmd` / `allow_commands` prefix and pass the same argv policy. The string is split on whitespace (no shell, no quoting). On exit 0 its stdout, capped at 8 KiB, ending in a `[loom:truncated N bytes]` marker if cut, is appended as one user message `[loom: working memory after compaction]\n<stdout>`; compaction folds tool results in place, so the end of the conversation is the position right after the fold. A refusal, timeout or non-zero exit injects nothing and does not end the run; the `compaction_reinject` trace event records it. The message is part of the saved `loom.context.v1`.
 - `--context-pack F` (prompt mode; `-` = stdin): inject a text context-pack (e.g. from `ikb search ... --format context-pack`) into the cached prompt prefix. It is not part of the saved `loom.context.v1`.
-- Provider `google-agent-platform-openai`: Agent Platform's OpenAI-compatible endpoint (project/location as for `google-agent-platform`, key in `x-goog-api-key`). `LOOM_EXTRA_BODY` (JSON object merged into OpenAI-compatible chat requests) and `LOOM_GENERATION_CONFIG` (merged into Gemini `generationConfig`) pass model-card sampling and thinking settings. HTTP resilience: `LOOM_HTTP_TIMEOUT` sets the per-request HTTP timeout (Go duration like `90s`, or bare seconds; default `600s`, since non-streamed reasoning responses can take minutes before headers arrive). `LOOM_RETRY_MAX_WAIT` is the total wait budget for HTTP 429 responses that carry no `Retry-After` (same format; default `90s`; `0` falls back to the short 3-retry backoff). Without it, 429 retries wait 2, 4, 8, 16, 30, 30 s (each wait capped at 30 s, the last clipped to the budget); 5xx keeps the short 0.5/1/2 s backoff and a `Retry-After` header is honored as sent. `LOOM_RETRY_MAX_WAIT_<PROVIDER>` overrides the budget for one provider (name upper-cased, non-alphanumerics become `_`, e.g. `LOOM_RETRY_MAX_WAIT_XAI`, `LOOM_RETRY_MAX_WAIT_GOOGLE_AGENT_PLATFORM`); an unset or invalid value falls back to `LOOM_RETRY_MAX_WAIT`. Each retry emits a `provider_retry` trace event.
+- Provider `google-agent-platform-openai`: Agent Platform's OpenAI-compatible endpoint (project/location as for `google-agent-platform`, key in `x-goog-api-key`). `LOOM_EXTRA_BODY` (JSON object merged into OpenAI-compatible chat requests) and `LOOM_GENERATION_CONFIG` (merged into Gemini `generationConfig`) pass model-card sampling and thinking settings. HTTP resilience: `LOOM_HTTP_TIMEOUT` sets the per-request HTTP timeout (Go duration like `90s`, or bare seconds; default `600s`, since non-streamed reasoning responses can take minutes before headers arrive). `LOOM_RETRY_MAX_WAIT` is the total wait budget for HTTP 429 responses that carry no `Retry-After` (same format; default `90s`; `0` falls back to the short 3-retry backoff). Without it, 429 retries wait 2, 4, 8, 16, 30, 30 s (each wait capped at 30 s, the last clipped to the budget); 5xx keeps the short 0.5/1/2 s backoff and a `Retry-After` header is honored as sent. `LOOM_RETRY_MAX_WAIT_<PROVIDER>` overrides the budget for one provider (name upper-cased, non-alphanumerics become `_`, e.g. `LOOM_RETRY_MAX_WAIT_XAI`, `LOOM_RETRY_MAX_WAIT_GOOGLE_AGENT_PLATFORM`); an unset or invalid value falls back to `LOOM_RETRY_MAX_WAIT`. Each retry emits a `provider_retry` trace event. Provider `ollama` has no whole-request HTTP timeout by default (a non-streamed local generation sends headers only when it finishes); `LOOM_OLLAMA_TIMEOUT` (same format) or an explicit `LOOM_HTTP_TIMEOUT` sets one; the run `deadline_ms` and interrupts still bound it.
 - `--model-config PATH` (`LOOM_MODEL_CONFIG`), `--reserve-tokens N`, `--max-context-tokens N` (`LOOM_MAX_CONTEXT_TOKENS`): per-model budget JSON (`{"models":[{"provider":...,"model":...,"context_window":...,"max_output_tokens":...,"reserve_tokens":...,"keep_recent_tokens":...}]}`; zero fields are ignored). Compaction triggers when `max(len/4_estimate, last_provider_prompt_tokens + appended_estimate) > compaction_at` and then folds old tool results down to a low watermark of 80% of `compaction_at` (`target_tokens` in the `compaction` event), so one compaction leaves headroom for several turns instead of re-triggering on the next one; a still-over-`compaction_at` context after folding escalates `context_over_budget`; an `overflow` compaction folds every eligible message regardless of the target (where `compaction_at` precedence is flag > spec > `context_window - reserve_tokens` > `LOOM_MAX_CONTEXT_TOKENS` > 28000). Validation exits 2 if `reserve_tokens < max_output_tokens` or `context_window - reserve_tokens <= 0`. On a provider context-overflow error, loom compacts once (`reason: "overflow"`) and retries once; a second overflow escalates `context_over_budget` (exit 3). See `examples/models.example.json`.
 - `loom run --allow-cmd "<prefix>"` (repeatable) is a UNION with `constraints.allow_commands`; the union is then intersected with the global/agent layers (`LOOM_GLOBAL_ALLOW_COMMANDS`, `LOOM_AGENT_ALLOW_COMMANDS`) as in prompt mode. Without the flag, behavior is unchanged.
 
@@ -319,6 +364,13 @@ Some open-weight models answer with a tool call written as plain text instead of
 - Detection is strict. The content, trimmed and with at most one surrounding code fence removed, must be a JSON object, a JSON array of objects, or one or more `<tool_call>`, `<function_call>`, `<tool_use>`, `<|tool_call|>` or `<|call|>`-style wrappers (or a trailing harmony `<|call|>`) around such JSON, and nothing else. Every object needs a tool name EQUAL to a tool offered in this run (`name`, `tool`, `function` as a string, or `function.name`) and an `arguments`, `parameters` or `input` value that is a JSON object or a string encoding one. Prose with embedded JSON, unknown tool names, JSON without an arguments object, and answers that merely mention a tool never match.
 - Bounded: `constraints.max_text_tool_call_nudges` (default 2; 0 = off; no flag). After that many nudges the text is accepted as the final answer exactly as before (`status: success`). It never nudges on the last allowed turn, and each nudge is a model turn counted against `--max-turns`.
 - Runs before `--output-schema` validation, so a text tool call is not counted as an invalid answer. `capabilities --json` lists it as `text_tool_call_nudge`.
+
+## Empty replies (additive, default on)
+
+A model turn with no native tool calls and empty (or whitespace-only) content is not a final answer. A thinking model can spend its whole output budget on thinking and return nothing. For every provider, loom replaces the empty assistant message with `[empty reply]`, appends one user message (`[loom: your last reply was empty: it had no text and no tool call, so nothing was done. Call a tool through the tool-calling interface to continue, or reply with your final answer as text.]`), emits an `empty_reply` trace event and runs another turn.
+
+- Bounded: `constraints.max_empty_reply_nudges` (default 2; 0 = no nudge; no flag). When the nudges are spent, with 0, or on the last allowed turn, the run ends `status: empty_response`, exit 1 (`task_failure`), with an explanatory `output`. It is never `success`. Each nudge is a model turn counted against `--max-turns`.
+- Runs after the text-tool-call check and before `--output-schema` validation. `capabilities --json` lists it as `empty_reply_nudge`.
 
 ## Truncated responses (additive, default on)
 
@@ -353,8 +405,8 @@ Restrict what the model can do at exposure time; prompts are not the protection.
 
 - Tools that could never succeed in the run are not exposed, even if listed in `tools`: `run_command` and the job
   tools (`job_start`, `job_status`, `job_log`, `job_wait`, `job_kill`) and `run_script` while the effective allowlist (`--allow-cmd` /
-  `constraints.allow_commands`, after the global/agent layers) is empty, and `run_readonly` while
-  `constraints.readonly_commands` is unset. Without `--tools` the exposed set is otherwise unchanged.
+  `constraints.allow_commands`, after the global/agent layers) is empty, `run_readonly` while
+  `constraints.readonly_commands` is unset, and `fetch_url` while `constraints.fetch_domains` is empty. Without `--tools` the exposed set is otherwise unchanged.
 - The exposed schemas are frozen in the run prefix (`tool_schemas_json`) and every provider renders tools from it, so
   `frozen_prefix_hash` covers exactly what is sent. A resumed run keeps the spec from its checkpoint.
 - A call to a built-in tool that is not exposed runs nothing and returns
@@ -392,6 +444,35 @@ Loom keeps no allowlist of ids. An unknown or unserved id is detected from the p
 
 `loom models --provider <ollama|openai|anthropic|gemini> [--json]` (opt-in; the only call that lists models over the
 network) prints one id per line, or `{"schema_version":1,"provider":P,"models":[...]}` with `--json`. Errors exit 2.
+
+## Provider fallback (additive)
+
+`--fallback-model PROVIDER:MODEL` (repeatable, ordered; `run`, prompt mode, `serve`) or `constraints.fallback_models` names providers to use when the primary one cannot serve the run. The flag replaces the task-file list. The entry splits at the first colon, so `ollama:qwen3:4b` works; the provider must be explicit (not `auto`) and a model is required.
+
+- **Switches only on** an outage or an unserved id: HTTP 429 or 5xx still failing after the provider's own retry schedule (`provider_retry`), a transport failure (no HTTP response), or `model_not_found`. Never on policy violations, auth errors, context overflow, other 4xx, bad output or any model-content outcome.
+- **Switch:** the failed call is repeated on the next entry with the same frozen prefix and messages, so context carries over unchanged. `max_output_tokens` and `compaction_at` are re-resolved for the fallback model (same precedence: flag > spec > `--model-config` > env > default) and the smaller of each (current vs fallback) is kept: budgets only tighten. The repeated call already carries the clamped output cap. The run then stays on that entry (the failed provider is not retried). One `provider_switch` trace event per switch. When the last entry also fails, its error ends the run with the usual status (`provider_error`, `model_not_found`).
+- **Accounting:** `usage` is the sum over all answered turns; the `provider` of each answered turn is on its `stop` event. Budgets (context window, output cap) are resolved once for the primary model; a smaller-window fallback relies on overflow compaction.
+- **PHI:** under `--phi` (or `NEXUS_SENSITIVITY=phi`) every entry must be a local provider (the same check as the primary: `ollama`, or `openai` on a loopback/private endpoint); a cloud entry exits 2 at startup, before any model call. A malformed entry, unknown provider or missing key also exits 2 at startup.
+- `loom resume` rebuilds the chain from the checkpointed spec and starts again from the primary.
+
+## Web fetch (`fetch_url`, additive)
+
+An opt-in tool to read one web page as text. `schema_version` stays 1 (new tool name, new optional task key, new capabilities key). **Off by default**: the tool is not exposed (and not in the frozen prefix) unless the user names a host with `--allow-fetch HOST[,HOST]` (`run`, prompt mode, `serve`; repeatable, unioned with `constraints.fetch_domains`). The result is intersected with the operator layers `LOOM_GLOBAL_FETCH_DOMAINS` and `LOOM_AGENT_FETCH_DOMAINS` (comma-separated; an unset layer does not restrict). A malformed entry exits 2.
+
+```json
+{"constraints": {"fetch_domains": ["docs.example.org"]}}
+```
+
+- `fetch_url {url}`: one `GET` over `https`. An entry is an exact host or `host:port`; without a port only 443 is allowed; no wildcards, schemes or paths. A URL with credentials, another scheme, host or port is refused.
+- Redirects are followed (at most 5) and every hop is checked against the same list, so an off-list or `http` redirect target is refused.
+- No cookie jar, no `Authorization` or other credential header, no environment proxy.
+- Network targets: after DNS resolution the connection is made to the vetted address. A host that resolves to a loopback, private (RFC 1918, ULA), link-local (including 169.254.0.0/16), CGNAT, multicast or other reserved address is refused. Only an entry that is itself an IP literal, or the name `localhost` (loopback only), may reach such an address: the user named that exact target.
+- The response body is read up to the tool result cap (`--max-tool-result-bytes`, default 4096) and cut with a `[loom: response truncated at N bytes]` line. A non-2xx status, a non-text `Content-Type` and binary content are tool errors.
+- Under `--phi` (or `NEXUS_SENSITIVITY=phi`) every call is refused.
+- Refusals (`not in the allowed domains`, `http`, off-list redirect, private address, `--phi`) are recoverable tool errors with `violation_kind` `allowlist`, counted toward the tool-error strike limit; there is no fatal path.
+- Trace: no new event types. `tool_call` carries the `host` of the URL, never its path or query (`args_hash` is still over the full arguments).
+
+Code: `pkg/tools/fetch.go`, `pkg/policy/fetch.go`. Pinned by `pkg/tools/fetch_test.go`, `pkg/policy/fetch_test.go`.
 
 ## Read-only commands (`run_readonly`, additive, v0.3.0)
 
@@ -433,7 +514,9 @@ Control plane for a long-lived loom over the nexus file bus; the bus layout, id 
 
 State: `state/<ID>.context.json` (one persistent `loom.context.v1`), `state/<ID>.json` (private: `inflight`, `reply_to`, `trace`, `last_trace`, `peer`), per-turn trace `state/<ID>.traces/<request id>.jsonl` plus its `.ckpt`. Pointers in messages are bus-relative when inside the bus dir.
 
-Host -> loom kinds (`data`): `loom.task` / `loom.prompt` / `dm` (plain nexus/lite `bus send`: body = prompt) `{prompt, context_files?, constraints?}` (an empty `prompt` falls back to the body; of `constraints` only `max_turns`, `deadline_ms`, `max_total_tokens`, `max_output_tokens`, `max_tool_calls_per_turn` are read, and only to lower the serve-level value); `loom.inject` `{messages?: [{role, content}], files?: [path]}`; `loom.extract` `{what: "context"|"summary"}`; `loom.stop` `{reason?}`; `loom.resume` `{checkpoint?}` (a trace path or its `.ckpt`, bus-relative or absolute; default = the last turn). Unknown kinds are acked and ignored.
+Host -> loom kinds (`data`): `loom.task` / `loom.prompt` / `dm` (plain nexus/lite `bus send`: body = prompt) `{prompt, context_files?, constraints?}` (an empty `prompt` falls back to the body; of `constraints` only `max_turns`, `deadline_ms`, `max_total_tokens`, `max_output_tokens`, `max_tool_calls_per_turn` are read, and only to lower the serve-level value); `loom.inject` `{messages?: [{role, content}], files?: [path]}`; `loom.extract` `{what: "context"|"summary"}`; `loom.steer` `{prompt}` (or the body); `loom.followup` `{prompt, context_files?, constraints?}` (same shape as `loom.task`); `loom.stop` `{reason?}`; `loom.resume` `{checkpoint?}` (a trace path or its `.ckpt`, bus-relative or absolute; default = the last turn). Unknown kinds are acked and ignored.
+
+Steer and follow-up (inside a running turn): loom reads its inbox between model calls of a turn, never inside a tool call. `loom.steer` is read at that point (not acked) and its text is appended to the conversation as a user message before the next model call; several steers read together are appended in id order. It is also read once after a model call that produced a final answer: if one arrived, the run continues with that message while turns remain (`max_turns` still caps the turn; on the last turn the answer stands and the steer is handled as below). A steer has no reply of its own (the turn's `loom.result` answers) and carries no `constraints`: the budgets of the running turn apply. It is traced as `turn_notice` kind `steer` and is part of the persisted context. `loom.followup` is a `loom.task` that a running turn leaves unacked: it runs as the next user turn after the current one, in message-id order with other queued tasks, with its own `loom.result` (`meta.corr` = the follow-up id) and its `constraints` (lower-only). A `loom.steer` that reaches a turn boundary (no turn was running, or it arrived after the last in-turn read) is handled like a `loom.task` and starts a turn. Nothing is acked on the bus during a turn: a steer is acked at the next boundary, in id order, only after the context that holds it is written, so a crash or interrupt never loses one (a steer that never reached the conversation stays unacked and runs as a task). As soon as that context is written, the applied steer ids are recorded in the participant state (`steers_applied`); a restarted loom acks those at its first drain instead of running them, so a signal between the context write and the drain does not replay an applied steer. A crash also leaves an unconsumed follow-up unacked.
 
 Loom -> host kinds, addressed to `--reply-to` when set, else `meta.reply_to` (when a valid single bus target, not `ALL`) else the request's `sender` (a structured sender such as `uid/project/iid` is a valid sender but not a valid target; use `--reply-to`), always with `meta.corr` = request id:
 - `loom.result`: body = the turn's output; `data` `{request, status, exit_code, turns, user_turn, usage, trace, context_path?, run_id?, escalation?}`. `status`/`exit_code` as in section 3 (exit 3 does not end the loop). A failed control message (no checkpoint, unknown extract target, empty prompt) is answered with `status: harness_error`, `exit_code: 2` and `data.reason`; it is acked and loom keeps serving (exit 2 is only for startup/config errors). A turn lost to a crash: `status: interrupted`, `exit_code: 130`.

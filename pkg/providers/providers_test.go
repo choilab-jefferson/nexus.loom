@@ -28,7 +28,7 @@ func TestNormalizeStopReasonInvariantI1(t *testing.T) {
 	}
 }
 
-func TestReadNexusTokenStoreAndRedactSecret(t *testing.T) {
+func TestTokenFileAndRedactSecret(t *testing.T) {
 	// Hermetic: ambient env (e.g. IKB_MCP_TOKEN in a nexus session) beats the file.
 	for _, k := range []string{"IKB_MCP_TOKEN", "TYPESAFE_API_KEY", "NEXUS_ANTHROPIC_API_KEY", "NEXUS_GEMINI_API_KEY"} {
 		t.Setenv(k, "")
@@ -43,16 +43,13 @@ NEXUS_GOOGLE_AGENT_API_KEY=AIzaSyGAP1234567890abcdefghijklm
 TYPESAFE_API_KEY=ts-secret-token-999
 IKB_MCP_TOKEN=ikb-token-xyz
 `
-	if err := os.WriteFile(filepath.Join(tmp, "tokens.env"), []byte(tokensContent), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeTokens(t, tmp, tokensContent)
 
-	store := ReadNexusTokenStore()
-	if store["NEXUS_ANTHROPIC_API_KEY"] != "sk-ant-api03-1234567890abcdefghijklmnop" {
-		t.Fatalf("unexpected NEXUS_ANTHROPIC_API_KEY: %q", store["NEXUS_ANTHROPIC_API_KEY"])
+	if got := ResolveAPIKey("NEXUS_ANTHROPIC_API_KEY"); got != "sk-ant-api03-1234567890abcdefghijklmnop" {
+		t.Fatalf("unexpected NEXUS_ANTHROPIC_API_KEY: %q", got)
 	}
-	if store["NEXUS_GEMINI_API_KEY"] != "AIzaSyA1234567890abcdefghijklmnop" {
-		t.Fatalf("unexpected NEXUS_GEMINI_API_KEY: %q", store["NEXUS_GEMINI_API_KEY"])
+	if got := ResolveAPIKey("NEXUS_GEMINI_API_KEY"); got != "AIzaSyA1234567890abcdefghijklmnop" {
+		t.Fatalf("unexpected NEXUS_GEMINI_API_KEY: %q", got)
 	}
 	if got := ResolveAPIKey("TYPESAFE_API_KEY"); got != "ts-secret-token-999" {
 		t.Fatalf("expected ts-secret-token-999, got %q", got)
@@ -108,9 +105,7 @@ func TestPHIModeRefusesCloudProviders(t *testing.T) {
 func TestGoogleAgentPlatformProviderURLAndHeader(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("NEXUS_CONFIG_HOME", tmp)
-	if err := os.WriteFile(filepath.Join(tmp, "tokens.env"), []byte("NEXUS_GOOGLE_AGENT_API_KEY=gap-test-key-123\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeTokens(t, tmp, "NEXUS_GOOGLE_AGENT_API_KEY=gap-test-key-123\n")
 	if err := os.WriteFile(filepath.Join(tmp, "google-agent-platform-credit.json"), []byte(`{"project":"nexus-gcp-proj","location":"global"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -176,9 +171,7 @@ func TestGoogleAgentPlatformProviderURLAndHeader(t *testing.T) {
 func TestTypeSafeProvider(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("NEXUS_CONFIG_HOME", tmp)
-	if err := os.WriteFile(filepath.Join(tmp, "tokens.env"), []byte("TYPESAFE_API_KEY=ts-key-456\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeTokens(t, tmp, "TYPESAFE_API_KEY=ts-key-456\n")
 
 	var gotAuth string
 	var gotBody map[string]any

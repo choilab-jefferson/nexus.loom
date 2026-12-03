@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/choilab-jefferson/nexus.loom/pkg/engine"
@@ -171,5 +172,117 @@ func TestCapabilitiesListsCapabilityRestriction(t *testing.T) {
 		if fs.Lookup(f[2:]) == nil {
 			t.Errorf("listed flag %s is not registered", f)
 		}
+	}
+}
+
+func TestOpenWrapperFlag(t *testing.T) {
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	cap := addCapabilityFlags(fs)
+	if err := fs.Parse([]string{"--open-wrapper", "make", "--open-wrapper", "npm,make"}); err != nil {
+		t.Fatal(err)
+	}
+	spec := engine.TaskSpec{}
+	spec.Constraints.OpenWrappers = []string{"uvx"}
+	cap.apply(&spec)
+	if want := []string{"uvx", "make", "npm"}; !reflect.DeepEqual(spec.Constraints.OpenWrappers, want) {
+		t.Errorf("open wrappers = %v, want %v", spec.Constraints.OpenWrappers, want)
+	}
+	t.Setenv("LOOM_GLOBAL_OPEN_WRAPPERS", "")
+	t.Setenv("LOOM_AGENT_OPEN_WRAPPERS", "")
+	pol := policy.DefaultPolicyConfig(t.TempDir())
+	applyPolicyExtras(spec, pol)
+	if !reflect.DeepEqual(pol.OpenWrappers, []string{"uvx", "make", "npm"}) {
+		t.Errorf("policy OpenWrappers = %v", pol.OpenWrappers)
+	}
+	pol = policy.DefaultPolicyConfig(t.TempDir())
+	applyPolicyExtras(engine.TaskSpec{}, pol)
+	if len(pol.OpenWrappers) != 0 {
+		t.Errorf("default must open nothing, got %v", pol.OpenWrappers)
+	}
+}
+
+func TestOpenWrapperFlagUsageErrors(t *testing.T) {
+	for _, name := range []string{"bash", "sudo", "cargo", "ma*"} {
+		rc, _, errS := run(t, "", "-p", "x", "--provider", "mock", "--workspace", t.TempDir(), "--open-wrapper", name)
+		if rc != policy.ExitHarnessErr {
+			t.Errorf("--open-wrapper %s: exit %d, want 2", name, rc)
+		}
+		if !strings.Contains(errS, "open-wrapper") || !strings.Contains(errS, "openable names: make, npm, npx, uvx") {
+			t.Errorf("--open-wrapper %s: unclear message %q", name, errS)
+		}
+	}
+	// A task.json key is validated the same way.
+	p := t.TempDir() + "/task.json"
+	writeFile(t, p, `{"instruction":"x","constraints":{"open_wrappers":["sh"]}}`)
+	rc, _, errS := run(t, "", "run", "--task-file", p, "--provider", "mock", "--workspace", t.TempDir())
+	if rc != policy.ExitHarnessErr || !strings.Contains(errS, "always closed") {
+		t.Errorf("task.json open_wrappers sh: exit %d, %q", rc, errS)
+	}
+}
+
+func TestCapabilitiesListsOpenWrapper(t *testing.T) {
+	ow, ok := capabilitiesMap()["open_wrapper"].(map[string]any)
+	if !ok {
+		t.Fatal("capabilities lacks open_wrapper")
+	}
+	if ow["flag"] != "--open-wrapper" || ow["task_key"] != "constraints.open_wrappers" {
+		t.Errorf("open_wrapper = %v", ow)
+	}
+	if !reflect.DeepEqual(ow["openable"], []string{"make", "npm", "npx", "uvx"}) {
+		t.Errorf("openable = %v", ow["openable"])
+	}
+	if !reflect.DeepEqual(ow["always_closed"], policy.ClosedWrappers()) {
+		t.Errorf("always_closed = %v", ow["always_closed"])
+	}
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	addCapabilityFlags(fs)
+	if fs.Lookup("open-wrapper") == nil {
+		t.Error("open-wrapper flag not registered")
+	}
+}
+
+func TestAllowFetchFlagUnionAndPolicy(t *testing.T) {
+	t.Setenv("LOOM_GLOBAL_FETCH_DOMAINS", "")
+	t.Setenv("LOOM_AGENT_FETCH_DOMAINS", "")
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	cap := addCapabilityFlags(fs)
+	if err := fs.Parse([]string{"--allow-fetch", "a.example, b.example:8443", "--allow-fetch", "a.example"}); err != nil {
+		t.Fatal(err)
+	}
+	spec := engine.TaskSpec{}
+	spec.Constraints.FetchDomains = []string{"c.example"}
+	cap.apply(&spec)
+	if want := []string{"c.example", "a.example", "b.example:8443"}; !reflect.DeepEqual(spec.Constraints.FetchDomains, want) {
+		t.Errorf("fetch_domains = %v, want %v", spec.Constraints.FetchDomains, want)
+	}
+	pol := policy.DefaultPolicyConfig(t.TempDir())
+	applyPolicyExtras(spec, pol)
+	if want := []string{"c.example:443", "a.example:443", "b.example:8443"}; !reflect.DeepEqual(pol.FetchDomains, want) {
+		t.Errorf("policy fetch domains = %v, want %v", pol.FetchDomains, want)
+	}
+	// Default: nothing named, nothing reachable.
+	pol = policy.DefaultPolicyConfig(t.TempDir())
+	applyPolicyExtras(engine.TaskSpec{}, pol)
+	if len(pol.FetchDomains) != 0 {
+		t.Errorf("default must name no fetch domain, got %v", pol.FetchDomains)
+	}
+}
+
+func TestAllowFetchFlagUsageErrors(t *testing.T) {
+	for _, bad := range []string{"https://example.org", "*.example.org", "example.org/x"} {
+		rc, _, errS := run(t, "", "-p", "x", "--provider", "mock", "--workspace", t.TempDir(), "--allow-fetch", bad)
+		if rc != policy.ExitHarnessErr || !strings.Contains(errS, "allow-fetch") {
+			t.Errorf("--allow-fetch %s: exit %d, %q", bad, rc, errS)
+		}
+	}
+}
+
+func TestCapabilitiesListsFetchURL(t *testing.T) {
+	fu, ok := capabilitiesMap()["fetch_url"].(map[string]any)
+	if !ok {
+		t.Fatal("capabilities lacks fetch_url")
+	}
+	if fu["flag"] != "--allow-fetch" || fu["task_key"] != "constraints.fetch_domains" || fu["default"] != "off" || fu["scheme"] != "https" {
+		t.Errorf("fetch_url = %v", fu)
 	}
 }

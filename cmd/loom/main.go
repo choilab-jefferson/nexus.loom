@@ -62,6 +62,10 @@ Core flags:
   --turn-warning W     warn W turns before --max-turns (default 5; 0 disables warn notice)
   --no-turn-notices    disable both warn and final-turn notices
   --allow-cmd "cmd.."  allowlisted command prefix (repeatable)
+  --open-wrapper NAME  open one wrapper by exact name: make|npm|npx|uvx (repeatable; still needs
+                       a matching --allow-cmd prefix; sh/bash/eval/sudo etc. never open; bad name exits 2)
+  --allow-fetch HOST[,HOST]  enable the fetch_url tool for these exact hosts (host or host:port; https
+                       GET only; refused under --phi; default off; bad entry exits 2)
   --tools a,b          expose only these built-in tools (repeatable; default all;
                        run_command is never exposed without an --allow-cmd)
   --read-glob G, --write-glob G  confine file tools to these workspace globs (repeatable;
@@ -75,12 +79,15 @@ Core flags:
   --max-repeat-calls N end with repeated_call (exit 1) after N consecutive identical tool calls
                        (same tool and arguments, success or failure; warns at N-1; 0 = off, default 0; min 2)
   --max-total-tokens N, --deadline 90s, --max-tool-calls N   budgets (0 = unlimited)
-  --max-output-tokens N per-response output cap (flag > spec > model-config > LOOM_MAX_OUTPUT_TOKENS > 8192)
+  --max-output-tokens N per-response output cap (flag > spec > model-config > LOOM_MAX_OUTPUT_TOKENS > 8192; ollama: 32768)
+  --compaction MODE    fold (default) or summarize: after folding, one extra model call summarizes the
+                       folded span into one user message (counted in usage; failure falls back to fold)
   --max-context-tokens N  compaction threshold (flag > spec > context_window-reserve_tokens > LOOM_MAX_CONTEXT_TOKENS > 28000)
   --reserve-tokens N    headroom reserved for output + turn growth (flag > spec > model-config)
   --model-config F      JSON file of per-model budgets (or LOOM_MODEL_CONFIG)
   --max-cmd-timeout S   run_command timeout_s clamp: seconds or 10m (flag > spec > LOOM_MAX_CMD_TIMEOUT > 300)
   --pass-env NAME[,NAME|PREFIX*]  extra env for run_command children (repeatable; secret names only by exact match)
+  --jobs-root DIR      store job_* state as nexus-lite job records under DIR (flag > NEXUS_LITE_JOBS_ROOT)
   --context-in F, --context-out F  continue from / write a loom.context.v1 file ("-" = stdin/stdout)
   --context-pack F     inject an IKB context-pack text file ("-" = stdin) into the cached prefix
   --on-compact-cmd "cmd.."  after each compaction, run this allowlisted command (like run_command) and
@@ -93,8 +100,8 @@ Keys: ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY/GOOGLE_API_KEY, TYPESAFE
 
 Nexus integration (optional; not needed standalone):
   --phi                local-only (PHI) model confinement
-  ~/.config/nexus/tokens.env is read as a key fallback only if it exists;
-  IKB_MCP_TOKEN from it is injected only into "ikb" subprocesses.
+  --token-file PATH    read provider keys from this KEY=VALUE file, behind the environment
+                       (nothing else is read from disk; tools get tokens only via --pass-env)
 
 Exit codes: 0 ok, 1 task failed, 2 harness/config error, 3 escalate, 4 budget, 130 interrupted.
 `
@@ -140,13 +147,16 @@ type budgetFlags struct {
 	modelConfig       *string
 	maxCmdTimeout     *int
 	passEnv           *multiStringFlag
+	jobsRoot          *string
 	maxToolResult     *int
 	keepToolResult    *int
+	compaction        *string
 	turnWarning       *optionalIntFlag
 	noTurnNotices     *bool
 	maxConsecToolErrs *optionalIntFlag
 	maxRepeatCalls    *optionalIntFlag
 	outputSchema      *string
+	tokenFile         *string
 }
 
 func addBudgetFlags(fs *flag.FlagSet) budgetFlags {
@@ -155,7 +165,7 @@ func addBudgetFlags(fs *flag.FlagSet) budgetFlags {
 	maxCmdTimeout := new(int)
 	fs.Var((*secondsFlag)(maxCmdTimeout), "max-cmd-timeout", "upper clamp for run_command timeout_s: seconds (600) or duration (10m) (0 = spec, then LOOM_MAX_CMD_TIMEOUT, then 300)")
 	maxOutput := &optionalIntFlag{}
-	fs.Var(maxOutput, "max-output-tokens", "per-response output token cap (flag > spec > model-config > LOOM_MAX_OUTPUT_TOKENS > 8192)")
+	fs.Var(maxOutput, "max-output-tokens", "per-response output token cap (flag > spec > model-config > LOOM_MAX_OUTPUT_TOKENS > 8192; ollama: 32768)")
 	maxContextTokens := &optionalIntFlag{}
 	fs.Var(maxContextTokens, "max-context-tokens", "pre-send compaction token ceiling (flag > spec > model-config > LOOM_MAX_CONTEXT_TOKENS > 28000)")
 	reserveTokens := &optionalIntFlag{}
@@ -176,14 +186,25 @@ func addBudgetFlags(fs *flag.FlagSet) budgetFlags {
 		maxTotalTokens:    fs.Int("max-total-tokens", 0, "cumulative prompt+completion token budget (0 = unlimited)"),
 		deadline:          fs.Duration("deadline", 0, "wall-clock deadline for the run, e.g. 90s (0 = none)"),
 		maxToolCalls:      fs.Int("max-tool-calls", 0, "reject a model turn returning more tool calls than this (0 = unlimited)"),
-		maxToolResult:     fs.Int("max-tool-result-bytes", 0, "cap each tool result fed back to the model, bytes (0 = spec, then 16384; clamped to 256..262144)"),
+		jobsRoot:          fs.String("jobs-root", "", "store job_* state in the nexus-lite job-record layout under DIR (flag > NEXUS_LITE_JOBS_ROOT; default .loom/jobs in the workspace)"),
+		maxToolResult:     fs.Int("max-tool-result-bytes", 0, "cap each tool result fed back to the model, bytes (0 = spec, then 4096; clamped to 256..262144)"),
 		keepToolResult:    fs.Int("keep-tool-results", 0, "keep only the last K tool results verbatim, older ones become their first lines (0 = spec, then keep all)"),
+		compaction:        fs.String("compaction", "", "what a threshold compaction does: fold (default; old tool results become stubs) or summarize (fold, plus one extra model call that summarizes the folded span; counted in usage; failure falls back to fold)"),
 		turnWarning:       turnWarning,
 		noTurnNotices:     fs.Bool("no-turn-notices", false, "disable turn-cap warning and final-turn notices"),
 		maxConsecToolErrs: maxConsecToolErrs,
 		maxRepeatCalls:    maxRepeatCalls,
+		tokenFile:         fs.String("token-file", "", "KEY=VALUE file of provider keys, read behind the environment (the only file loom reads keys from; no implicit tokens.env)"),
 		outputSchema:      fs.String("output-schema", "", "JSON Schema file: the final answer must validate (supported subset: docs/contract.md); invalid answers are fed back for up to 2 retries, then exit 1"),
 	}
+}
+
+// applyTokenFile loads --token-file, if given. An unreadable file is a config error.
+func (b budgetFlags) applyTokenFile() error {
+	if b.tokenFile == nil || strings.TrimSpace(*b.tokenFile) == "" {
+		return nil
+	}
+	return policy.LoadTokenFile(strings.TrimSpace(*b.tokenFile))
 }
 
 func (b budgetFlags) overrides() engine.BudgetOverrides {
@@ -230,11 +251,17 @@ func (b budgetFlags) apply(spec *engine.TaskSpec) {
 	if b.reserveTokens != nil && b.reserveTokens.v != nil && *b.reserveTokens.v > 0 {
 		spec.ReserveTokens = *b.reserveTokens.v
 	}
+	if b.jobsRoot != nil && *b.jobsRoot != "" {
+		spec.Constraints.JobsRoot = *b.jobsRoot
+	}
 	if *b.maxToolResult > 0 {
 		spec.Constraints.MaxToolResultBytes = *b.maxToolResult
 	}
 	if *b.keepToolResult > 0 {
 		spec.Constraints.KeepToolResults = *b.keepToolResult
+	}
+	if b.compaction != nil && *b.compaction != "" {
+		spec.Constraints.Compaction = *b.compaction
 	}
 	if b.turnWarning != nil && b.turnWarning.v != nil {
 		spec.Constraints.TurnWarning = b.turnWarning.v
@@ -335,7 +362,14 @@ func applyPolicyExtras(spec engine.TaskSpec, pol *policy.PolicyConfig) {
 	if len(spec.Constraints.AllowCommands) > 0 {
 		pol.AllowCommands = policy.EffectiveAllowCommands([][]string(spec.Constraints.AllowCommands))
 	}
+	if len(spec.Constraints.OpenWrappers) > 0 {
+		pol.OpenWrappers = policy.EffectiveOpenWrappers(spec.Constraints.OpenWrappers)
+	}
+	if len(spec.Constraints.FetchDomains) > 0 {
+		pol.FetchDomains = policy.EffectiveFetchDomains(spec.Constraints.FetchDomains)
+	}
 	pol.PassEnv = spec.Constraints.PassEnv
+	pol.JobsRoot = spec.Constraints.JobsRoot
 	pol.ReadonlyCommands = spec.Constraints.ReadonlyCommands
 	pol.ReadonlyGitCommonDirs = spec.Constraints.ReadonlyGitCommonDirs
 	pol.ReadonlyGlabGroups = spec.Constraints.ReadonlyGlabGroups
@@ -414,6 +448,11 @@ func capabilitiesMap() map[string]any {
 		"subcommands":        []string{"run", "resume", "serve", "capabilities", "models", "version"},
 		"default_models":     defaultModels(),
 		"agents_md_autoload": true,
+		"token_file": map[string]any{
+			"flag":    "--token-file",
+			"default": "none",
+			"note":    "provider keys come from the environment; --token-file PATH adds a KEY=VALUE file behind it; no tokens.env or other file is read implicitly, and run_command children get a token only via --pass-env",
+		},
 		"context_continuation": map[string]any{
 			"schema":      engine.ContextSchema,
 			"flags":       []string{"--context-in", "--context-out"},
@@ -428,6 +467,25 @@ func capabilitiesMap() map[string]any {
 			"command":     "loom serve --bus-dir DIR --name ID",
 		},
 		"read_only_commands": true,
+		"open_wrapper": map[string]any{
+			"flag":          "--open-wrapper",
+			"task_key":      "constraints.open_wrappers",
+			"default":       []string{},
+			"openable":      policy.OpenableWrappers(),
+			"always_closed": policy.ClosedWrappers(),
+			"layers":        "LOOM_GLOBAL_OPEN_WRAPPERS, LOOM_AGENT_OPEN_WRAPPERS (comma-separated, intersected)",
+			"allowlist":     "an opened wrapper still needs a matching allow_commands prefix",
+			"trace_event":   "run_start.open_wrappers",
+		},
+		"fallback_model": map[string]any{
+			"flag":        "--fallback-model",
+			"task_key":    "constraints.fallback_models",
+			"format":      "PROVIDER:MODEL",
+			"default":     []string{},
+			"switch_on":   []string{"model_not_found", "rate_limited", "server_error", "transport_error"},
+			"phi":         "every fallback must be a local provider; a cloud one exits 2 at startup",
+			"trace_event": "provider_switch",
+		},
 		"readonly_commands": map[string]any{
 			"tool":      "run_readonly",
 			"task_key":  "constraints.readonly_commands",
@@ -436,6 +494,23 @@ func capabilitiesMap() map[string]any {
 			"allowlist": policy.ReadonlyAllowlist(),
 			"shell":     false,
 			"env":       "PATH, HOME, LANG, LC_*, TZ, XDG_CONFIG_HOME; GITLAB_*/GLAB_* only when named in constraints.pass_env",
+		},
+		"fetch_url": map[string]any{
+			"tool":      "fetch_url",
+			"flag":      "--allow-fetch",
+			"task_key":  "constraints.fetch_domains",
+			"default":   "off",
+			"entries":   "exact host or host:port (port 443 unless given); no wildcards",
+			"layers":    "LOOM_GLOBAL_FETCH_DOMAINS, LOOM_AGENT_FETCH_DOMAINS (comma-separated, intersected)",
+			"method":    "GET",
+			"scheme":    "https",
+			"redirects": "each hop re-checked against the list; at most 5",
+			"private":   "a host resolving to a loopback, private or link-local address is refused unless the entry is an IP literal or localhost",
+			"phi":       "refused under --phi (recoverable allowlist error)",
+			"cookies":   false,
+			"auth":      false,
+			"cap":       "response text capped at the tool result size (--max-tool-result-bytes); non-text content refused",
+			"trace":     "tool_call.host only (no path or query)",
 		},
 		"tool_result_cap": map[string]any{
 			"task_key": "constraints.max_tool_result_bytes",
@@ -450,6 +525,14 @@ func capabilitiesMap() map[string]any {
 			"flag":     "--keep-tool-results",
 			"default":  0,
 			"elided":   "[loom:elided bytes=N lines=N] followed by the first lines",
+		},
+		"compaction": map[string]any{
+			"task_key":    "constraints.compaction",
+			"flag":        "--compaction",
+			"default":     engine.CompactionFold,
+			"modes":       []string{engine.CompactionFold, engine.CompactionSummarize},
+			"trace_event": "compaction",
+			"note":        "summarize: a threshold compaction makes one extra model call that summarizes the folded span into one user message; its tokens count in usage and max_total_tokens; the call reuses the frozen prefix; any failure falls back to fold; overflow compactions always fold; trace field mode",
 		},
 		"repeat_call_guard": map[string]any{
 			"flag":            "--max-repeat-calls",
@@ -466,6 +549,13 @@ func capabilitiesMap() map[string]any {
 			"trace_event": "text_tool_call",
 			"note":        "a reply with no native tool calls whose whole content is a JSON tool call (bare, one code fence, or <tool_call>/<|call|> wrapped) for an offered tool is not accepted as final: one in-band notice per nudge, then accepted as the final answer; 0 = off; no flag; runs before output_schema validation",
 		},
+		"empty_reply_nudge": map[string]any{
+			"task_key":        "constraints.max_empty_reply_nudges",
+			"default":         engine.DefaultEmptyReplyNudges,
+			"terminal_status": "empty_response",
+			"trace_event":     "empty_reply",
+			"note":            "a reply with no native tool calls and empty content (a thinking model that spent its tokens on thinking) is not a final answer: one in-band notice per nudge, then status empty_response (exit 1); 0 = end on the first empty reply; also on the last turn; no flag",
+		},
 		"output_truncation_recovery": map[string]any{
 			"task_key":        "constraints.max_output_truncations",
 			"default":         engine.DefaultOutputTruncations,
@@ -478,7 +568,7 @@ func capabilitiesMap() map[string]any {
 			"task_keys":       []string{"tools", "read_globs", "write_globs", "max_disallowed_tool_requests"},
 			"refusal_kinds":   []string{"tool_not_available", "allowlist", "path_not_allowed"},
 			"terminal_status": "constraint_failure",
-			"note":            "run_command and job tools are exposed only with a non-empty allowlist, run_readonly only with readonly_commands; read/write globs do not confine command children",
+			"note":            "run_command and job tools are exposed only with a non-empty allowlist, run_readonly only with readonly_commands, fetch_url only with fetch_domains; read/write globs do not confine command children",
 		},
 		"exit_codes": exitCodeNames,
 	}
@@ -528,6 +618,10 @@ func runSubcommand(args []string) int {
 	}
 	bf.apply(&spec)
 	if err := bf.applyOutputSchema(&spec); err != nil {
+		fmt.Fprintf(os.Stderr, "loom run error: %v\n", err)
+		return policy.ExitHarnessErr
+	}
+	if err := bf.applyTokenFile(); err != nil {
 		fmt.Fprintf(os.Stderr, "loom run error: %v\n", err)
 		return policy.ExitHarnessErr
 	}
@@ -584,6 +678,10 @@ func runPromptMode(args []string) int {
 		fmt.Fprintf(os.Stderr, "loom error: %v\n", err)
 		return policy.ExitHarnessErr
 	}
+	if err := bf.applyTokenFile(); err != nil {
+		fmt.Fprintf(os.Stderr, "loom error: %v\n", err)
+		return policy.ExitHarnessErr
+	}
 	cf.apply(&spec)
 	capf.apply(&spec)
 
@@ -608,8 +706,20 @@ func executeSpec(spec engine.TaskSpec, workspace, providerName, modelName, trace
 		}
 		prior = c
 	}
+	if err := policy.ValidateOpenWrappers(spec.Constraints.OpenWrappers); err != nil {
+		fmt.Fprintf(os.Stderr, "loom error: %v\n", err)
+		return policy.ExitHarnessErr
+	}
+	if err := policy.ValidateFetchDomains(spec.Constraints.FetchDomains); err != nil {
+		fmt.Fprintf(os.Stderr, "loom error: %v\n", err)
+		return policy.ExitHarnessErr
+	}
 	pol := policy.DefaultPolicyConfig(workspace)
 	pol.PHIMode = phiFlag || strings.EqualFold(os.Getenv("NEXUS_SENSITIVITY"), "phi")
+	if err := phiFetchConflict(pol.PHIMode, spec.Constraints.FetchDomains); err != nil {
+		fmt.Fprintf(os.Stderr, "loom error: %v\n", err)
+		return policy.ExitHarnessErr
+	}
 
 	applyPolicyExtras(spec, pol)
 
@@ -631,7 +741,7 @@ func executeSpec(spec engine.TaskSpec, workspace, providerName, modelName, trace
 		}
 	}
 
-	prov, err := buildProvider(providerName, modelName, pol.PHIMode)
+	prov, err := buildProviderChain(providerName, modelName, spec.Constraints.FallbackModels, pol.PHIMode)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loom provider error: %v\n", err)
 		return policy.ExitHarnessErr
@@ -821,11 +931,15 @@ func runResume(args []string) int {
 		fmt.Fprintf(os.Stderr, "loom resume error: %v\n", err)
 		return policy.ExitHarnessErr
 	}
+	if err := bf.applyTokenFile(); err != nil {
+		fmt.Fprintf(os.Stderr, "loom resume error: %v\n", err)
+		return policy.ExitHarnessErr
+	}
 
 	pol := policy.DefaultPolicyConfig(cf.Meta.Workspace)
 	pol.PHIMode = cf.Meta.PHI
 	applyPolicyExtras(spec, pol)
-	prov, err := buildProvider(cf.Meta.Provider, cf.Meta.Model, pol.PHIMode)
+	prov, err := buildProviderChain(cf.Meta.Provider, cf.Meta.Model, spec.Constraints.FallbackModels, pol.PHIMode)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "loom provider error: %v\n", err)
 		return policy.ExitHarnessErr
@@ -886,7 +1000,7 @@ func buildProvider(name, model string, phiMode bool) (providers.Provider, error)
 // its own violation path.
 func needKey(p providers.Provider, key string, phiMode bool, envNames string) (providers.Provider, error) {
 	if !phiMode && strings.TrimSpace(key) == "" {
-		return nil, fmt.Errorf("missing API key: set %s in the environment (optionally the Nexus token file ~/.config/nexus/tokens.env), or choose another --provider (e.g. ollama, mock)", envNames)
+		return nil, fmt.Errorf("missing API key: set %s in the environment (or pass --token-file PATH), or choose another --provider (e.g. ollama, mock)", envNames)
 	}
 	return p, nil
 }

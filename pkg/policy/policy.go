@@ -7,8 +7,10 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
@@ -113,6 +115,9 @@ type PolicyConfig struct {
 	WriteAllow    []string
 	DenyGlobs     []string
 	AllowCommands [][]string
+	// OpenWrappers lists the user-opened wrappers (subset of OpenableWrappers, exact names).
+	// An opened wrapper still has to match an AllowCommands prefix.
+	OpenWrappers []string
 	// ReadonlyCommands enables the run_readonly tool for these executables
 	// ("git", "glab"); empty (default) leaves the tool disabled.
 	ReadonlyCommands []string
@@ -123,8 +128,15 @@ type PolicyConfig struct {
 	// ReadonlyGlabGroups lists the groups allowed as the first segment of a
 	// three-segment glab -R value.
 	ReadonlyGlabGroups []string
+	// FetchDomains enables the fetch_url tool for these canonical host:port entries (see
+	// NormalizeFetchEntry); empty (default) leaves the tool disabled. Set by the user only.
+	FetchDomains []string
 	// PassEnv extends the run_command env allowlist: exact names or PREFIX* patterns.
-	PassEnv        []string
+	PassEnv []string
+	// JobsRoot, when non-empty, stores job_* state in the nexus-lite job-record layout under this
+	// directory instead of <workspace>/.loom/jobs. Set by the user (--jobs-root), never by the model;
+	// empty falls back to $NEXUS_LITE_JOBS_ROOT. It is not workspace-confined.
+	JobsRoot       string
 	MaxReadLines   int
 	MaxOutputBytes int
 	PHIMode        bool
@@ -136,8 +148,11 @@ type PolicyConfig struct {
 
 // Bounds for constraints.max_tool_result_bytes (per-result cap fed back to the model).
 const (
-	MinToolResultBytes = 256
-	MaxToolResultBytes = 1 << 18
+	// DefaultToolResultBytes caps each tool result fed back to the model. 4096 measured
+	// -12.5% USD per solved task vs 16384 at equal pass rate (bench 67).
+	DefaultToolResultBytes = 4096
+	MinToolResultBytes     = 256
+	MaxToolResultBytes     = 1 << 18
 )
 
 // ClampToolResultBytes returns n clamped to [MinToolResultBytes, MaxToolResultBytes].
@@ -160,14 +175,16 @@ func DefaultPolicyConfig(workspace string) *PolicyConfig {
 		DenyGlobs:        []string{".git", ".git/**", "**/.git/**", ".env", ".env*", "**/.env*"},
 		AllowCommands:    nil,
 		MaxReadLines:     400,
-		MaxOutputBytes:   16384,
+		MaxOutputBytes:   DefaultToolResultBytes,
 		PHIMode:          false,
 		MaxCmdTimeoutSec: 300,
 		Seen:             NewSeenFiles(),
 	}
 }
 
-var forbiddenWrappers = map[string]bool{
+// closedWrappers can never be opened: shells and eval/exec run arbitrary code outside the
+// argv policy, and sudo/su change identity, so opening them would void every other rule.
+var closedWrappers = map[string]bool{
 	"sh":   true,
 	"bash": true,
 	"zsh":  true,
@@ -175,12 +192,85 @@ var forbiddenWrappers = map[string]bool{
 	"fish": true,
 	"eval": true,
 	"exec": true,
+	"sudo": true,
+	"su":   true,
+}
+
+// openableWrappers are build/launcher executables refused by default; only the user can open
+// one, by exact name (--open-wrapper / constraints.open_wrappers), never via --allow-cmd or globs.
+var openableWrappers = map[string]bool{
 	"make": true,
 	"npm":  true,
 	"npx":  true,
 	"uvx":  true,
-	"sudo": true,
-	"su":   true,
+}
+
+// ClosedWrappers returns the always-closed wrapper names, sorted.
+func ClosedWrappers() []string { return sortedKeys(closedWrappers) }
+
+// OpenableWrappers returns the wrapper names a user may open, sorted.
+func OpenableWrappers() []string { return sortedKeys(openableWrappers) }
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ValidateOpenWrappers rejects any name that is not an exact user-openable wrapper.
+func ValidateOpenWrappers(names []string) error {
+	for _, n := range names {
+		switch {
+		case closedWrappers[n]:
+			return fmt.Errorf("open-wrapper %q: always closed (shells, eval, exec, sudo and su can never be opened); openable names: %s", n, strings.Join(OpenableWrappers(), ", "))
+		case !openableWrappers[n]:
+			return fmt.Errorf("open-wrapper %q: unknown wrapper (exact names only, no globs); openable names: %s", n, strings.Join(OpenableWrappers(), ", "))
+		}
+	}
+	return nil
+}
+
+// IntersectOpenWrappers keeps the names present in both lists (task order); no layer widens another.
+func IntersectOpenWrappers(a, b []string) []string {
+	out := []string{}
+	for _, n := range a {
+		if containsName(b, n) && !containsName(out, n) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func containsName(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// EffectiveOpenWrappers applies the global and agent layers (operator-set via
+// LOOM_GLOBAL_OPEN_WRAPPERS / LOOM_AGENT_OPEN_WRAPPERS, comma-separated) to the task list,
+// like EffectiveAllowCommands. An unset layer does not restrict.
+func EffectiveOpenWrappers(task []string) []string {
+	layer := func(env string) []string {
+		v := strings.TrimSpace(os.Getenv(env))
+		if v == "" {
+			return task
+		}
+		out := []string{}
+		for _, e := range strings.Split(v, ",") {
+			if e = strings.TrimSpace(e); e != "" {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	return IntersectOpenWrappers(IntersectOpenWrappers(layer("LOOM_GLOBAL_OPEN_WRAPPERS"), layer("LOOM_AGENT_OPEN_WRAPPERS")), task)
 }
 
 // IntersectAllowCommands computes effective_allowlist = global ∩ agent ∩ task.
@@ -451,8 +541,11 @@ func ValidateCommandArgv(argv []string, cfg *PolicyConfig) error {
 		return &ViolationError{Reason: "empty executable in argv[0]; " + argvShapeHint, Kind: KindMalformed}
 	}
 	base := filepath.Base(bin)
-	if forbiddenWrappers[base] {
+	if closedWrappers[base] {
 		return &ViolationError{Reason: fmt.Sprintf("forbidden shell or wrapper executable %q; %s", base, evalHint), Kind: KindEvalFlag}
+	}
+	if openableWrappers[base] && (cfg == nil || !containsName(cfg.OpenWrappers, base)) {
+		return &ViolationError{Reason: fmt.Sprintf("wrapper executable %q is closed by default; the user can open it with --open-wrapper %s (plus an --allow-cmd prefix); %s", base, base, evalHint), Kind: KindEvalFlag}
 	}
 	interp := interpreterBase(base)
 	for _, arg := range argv[1:] {
@@ -489,23 +582,21 @@ func formatAllowed(list [][]string) string {
 	return strings.Join(parts, ", ")
 }
 
-// ReadNexusTokenStore reads key=value pairs from $NEXUS_CONFIG_HOME/tokens.env
-// (default ~/.config/nexus/tokens.env).
-func ReadNexusTokenStore() map[string]string {
-	out := make(map[string]string)
-	cfgDir := strings.TrimSpace(os.Getenv("NEXUS_CONFIG_HOME"))
-	if cfgDir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil || home == "" {
-			return out
-		}
-		cfgDir = filepath.Join(home, ".config", "nexus")
-	}
-	tokensPath := filepath.Join(cfgDir, "tokens.env")
-	data, err := os.ReadFile(tokensPath)
+var (
+	tokenFileMu sync.RWMutex
+	tokenFile   map[string]string
+)
+
+// LoadTokenFile reads key=value pairs (optional "export " prefix, "#" comments,
+// matching quotes stripped) from path and makes them the key fallback behind
+// the process environment. It is the only file loom reads keys from, and only
+// when the user passes --token-file; an unreadable file is an error.
+func LoadTokenFile(path string) error {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return out
+		return fmt.Errorf("token file: %w", err)
 	}
+	out := make(map[string]string)
 	for _, rawLine := range strings.Split(string(data), "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -527,20 +618,32 @@ func ReadNexusTokenStore() map[string]string {
 			out[k] = v
 		}
 	}
-	return out
+	tokenFileMu.Lock()
+	tokenFile = out
+	tokenFileMu.Unlock()
+	return nil
 }
 
-// ResolveAPIKey returns the first non-empty candidate, preferring the process
-// environment over $NEXUS_CONFIG_HOME/tokens.env (env wins, file is fallback).
+// ResetTokenFile drops any loaded token file (tests).
+func ResetTokenFile() {
+	tokenFileMu.Lock()
+	tokenFile = nil
+	tokenFileMu.Unlock()
+}
+
+// ResolveAPIKey returns the first non-empty candidate: the process environment
+// first, then the file given with --token-file (LoadTokenFile). Without that
+// flag nothing is read from disk.
 func ResolveAPIKey(envAndStoreKeys ...string) string {
 	for _, k := range envAndStoreKeys {
 		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
 			return v
 		}
 	}
-	store := ReadNexusTokenStore()
+	tokenFileMu.RLock()
+	defer tokenFileMu.RUnlock()
 	for _, k := range envAndStoreKeys {
-		if v := strings.TrimSpace(store[k]); v != "" {
+		if v := strings.TrimSpace(tokenFile[k]); v != "" {
 			return v
 		}
 	}

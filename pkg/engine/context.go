@@ -146,7 +146,11 @@ func RepairMessages(in []compact.Message) ([]compact.Message, []string) {
 }
 
 func appendPlain(out []compact.Message, m compact.Message) []compact.Message {
-	if n := len(out); n > 0 && out[n-1].Role == m.Role && len(out[n-1].ToolCalls) == 0 && m.Role != "tool" {
+	// The rolling summary is never merged with another message, either way: it must stay
+	// one framed block of untrusted data, and other text must not inherit its flag.
+	// Providers that need alternating roles merge consecutive user messages on the wire.
+	if n := len(out); n > 0 && out[n-1].Role == m.Role && len(out[n-1].ToolCalls) == 0 && m.Role != "tool" &&
+		!out[n-1].Summary && !m.Summary {
 		out[n-1].Content = strings.TrimRight(out[n-1].Content, "\n") + "\n\n" + m.Content
 		return out
 	}

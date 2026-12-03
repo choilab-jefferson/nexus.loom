@@ -560,3 +560,61 @@ func TestDefaultSystemPromptSaysBatchToolCalls(t *testing.T) {
 		t.Errorf("default system prompt lacks the batching guidance: %q", defaultSystemPrompt)
 	}
 }
+
+func TestFetchURLTracesHostOnly(t *testing.T) {
+	pol := policy.DefaultPolicyConfig(t.TempDir())
+	pol.FetchDomains = []string{"example.org:443"} // the call names another host: refused, still traced
+	mock := providers.NewScriptedMockProvider(
+		toolCallResp("1", "fetch_url", map[string]any{"url": "https://example.com/private/path?token=SECRETVALUE"}),
+		providers.Response{Content: "done", RawStopReason: "stop"},
+	)
+	var buf bytes.Buffer
+	spec := TaskSpec{TaskID: "t", Instruction: "go", Constraints: TaskConstraints{MaxTurns: 4}}
+	res := RunTask(context.Background(), spec, pol, mock, trace.NewWriter(&buf))
+	if res.ExitCode != policy.ExitOK {
+		t.Fatalf("got %d %s", res.ExitCode, res.Status)
+	}
+	tr := buf.String()
+	if !strings.Contains(tr, `"host":"example.com"`) || !strings.Contains(tr, `"kind":"allowlist"`) {
+		t.Errorf("trace lacks host or allowlist refusal:\n%s", tr)
+	}
+	for _, leak := range []string{"SECRETVALUE", "/private/path"} {
+		if strings.Contains(tr, leak) {
+			t.Errorf("trace leaks %q:\n%s", leak, tr)
+		}
+	}
+}
+
+func TestTaskJSONFetchDomains(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "task.json")
+	if err := os.WriteFile(p, []byte(`{"instruction":"x","constraints":{"fetch_domains":["docs.example.org"]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	spec, err := LoadTaskFile(p)
+	if err != nil || len(spec.Constraints.FetchDomains) != 1 || spec.Constraints.FetchDomains[0] != "docs.example.org" {
+		t.Fatalf("got %+v, %v", spec.Constraints.FetchDomains, err)
+	}
+}
+
+// Under PHI fetch_url always refuses, so it is not offered even when fetch domains are set.
+func TestFetchURLHiddenUnderPHI(t *testing.T) {
+	pol := policy.DefaultPolicyConfig(t.TempDir())
+	pol.FetchDomains = []string{"example.org:443"}
+	names, err := exposedTools(nil, pol)
+	if err != nil || !containsName(names, "fetch_url") {
+		t.Fatalf("fetch_url must be offered without PHI: %v %v", names, err)
+	}
+	pol.PHIMode = true
+	if names, _ = exposedTools(nil, pol); containsName(names, "fetch_url") {
+		t.Fatalf("fetch_url offered under PHI: %v", names)
+	}
+}
+
+func containsName(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}

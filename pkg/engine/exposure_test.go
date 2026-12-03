@@ -58,14 +58,14 @@ func TestExposureDropsRunCommandWithoutAllowlist(t *testing.T) {
 	pol := policy.DefaultPolicyConfig(t.TempDir())
 	mock := doneMock()
 	RunTask(context.Background(), TaskSpec{Instruction: "x"}, pol, mock, nil)
-	if mock.RecordedHash[0] != expectedHash(t, builtinsExcept(append(cmdToolNames, "run_readonly")...)) {
+	if mock.RecordedHash[0] != expectedHash(t, builtinsExcept(append(cmdToolNames, "run_readonly", "fetch_url")...)) {
 		t.Fatal("run_command and the job tools must not be exposed when allow_commands is empty")
 	}
 
 	pol.AllowCommands = [][]string{{"go", "test"}}
 	mock = doneMock()
 	RunTask(context.Background(), TaskSpec{Instruction: "x"}, pol, mock, nil)
-	if mock.RecordedHash[0] != expectedHash(t, builtinsExcept("run_readonly")) {
+	if mock.RecordedHash[0] != expectedHash(t, builtinsExcept("run_readonly", "fetch_url")) {
 		t.Fatal("run_command and the job tools expected when a command is allowlisted")
 	}
 }
@@ -76,8 +76,26 @@ func TestExposureRunReadonlyOnlyWhenEnabled(t *testing.T) {
 	mock := doneMock()
 	spec := TaskSpec{Instruction: "x", Constraints: TaskConstraints{ReadonlyCommands: []string{"git"}}}
 	RunTask(context.Background(), spec, pol, mock, nil)
-	if mock.RecordedHash[0] != expectedHash(t, builtinsExcept(cmdToolNames...)) {
+	if mock.RecordedHash[0] != expectedHash(t, builtinsExcept(append(cmdToolNames, "fetch_url")...)) {
 		t.Fatal("run_readonly must be exposed when readonly_commands is set")
+	}
+}
+
+func TestExposureFetchURLOnlyWhenDomainNamed(t *testing.T) {
+	pol := policy.DefaultPolicyConfig(t.TempDir())
+	pol.FetchDomains = []string{"example.org:443"}
+	mock := doneMock()
+	RunTask(context.Background(), TaskSpec{Instruction: "x"}, pol, mock, nil)
+	if mock.RecordedHash[0] != expectedHash(t, builtinsExcept(append(cmdToolNames, "run_readonly")...)) {
+		t.Fatal("fetch_url must be exposed when a fetch domain is named")
+	}
+	// An explicit tool list cannot expose it without a domain.
+	pol.FetchDomains = nil
+	mock = doneMock()
+	spec := TaskSpec{Instruction: "x", Constraints: TaskConstraints{Tools: []string{"read_file", "fetch_url"}}}
+	RunTask(context.Background(), spec, pol, mock, nil)
+	if mock.RecordedHash[0] != expectedHash(t, []string{"read_file"}) {
+		t.Fatal("fetch_url must stay hidden without a fetch domain even when listed in tools")
 	}
 }
 

@@ -24,6 +24,11 @@ import (
 // task spec, --max-output-tokens nor LOOM_MAX_OUTPUT_TOKENS sets one.
 const DefaultMaxOutputTokens = 8192
 
+// OllamaNumCtx is the Ollama context size (num_ctx) and, when no output cap is configured, also
+// the num_predict default: thinking tokens count toward num_predict, so the generic default would
+// starve a thinking model of its answer, while an unbounded generation could run forever.
+const OllamaNumCtx = 32768
+
 // StopReason represents the canonical Loom v0.1 Invariant I1 stop reason kinds.
 type StopReason string
 
@@ -121,15 +126,9 @@ type Provider interface {
 	Chat(ctx context.Context, prefix compact.PrefixHeader, msgs []compact.Message, maxTokens int) (Response, error)
 }
 
-// ReadNexusTokenStore reads key=value pairs from $NEXUS_CONFIG_HOME/tokens.env
-// (default ~/.config/nexus/tokens.env).
-func ReadNexusTokenStore() map[string]string {
-	return policy.ReadNexusTokenStore()
-}
-
 // ResolveAPIKey checks every candidate in os.Getenv() (in the order given: put
-// standard names first, NEXUS_* aliases after), then the optional Nexus token
-// file ~/.config/nexus/tokens.env, which is silently skipped when absent.
+// standard names first, NEXUS_* aliases after), then the file given with
+// --token-file, if any. No file is read otherwise.
 func ResolveAPIKey(envAndStoreKeys ...string) string {
 	return policy.ResolveAPIKey(envAndStoreKeys...)
 }
@@ -273,17 +272,37 @@ const defaultHTTPTimeout = 600 * time.Second
 // (Go duration like "90s", or bare seconds), default 600s: non-streamed
 // reasoning responses can take minutes before headers arrive.
 func httpTimeout() time.Duration {
-	v := strings.TrimSpace(os.Getenv("LOOM_HTTP_TIMEOUT"))
-	if v == "" {
-		return defaultHTTPTimeout
-	}
-	if d, err := time.ParseDuration(v); err == nil && d > 0 {
+	if d, ok := envTimeout("LOOM_HTTP_TIMEOUT"); ok {
 		return d
 	}
-	if n, err := strconv.Atoi(v); err == nil && n > 0 {
-		return time.Duration(n) * time.Second
-	}
 	return defaultHTTPTimeout
+}
+
+// envTimeout parses a positive Go duration or bare seconds from env name.
+func envTimeout(name string) (time.Duration, bool) {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return 0, false
+	}
+	if d, err := time.ParseDuration(v); err == nil && d > 0 {
+		return d, true
+	}
+	if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		return time.Duration(n) * time.Second, true
+	}
+	return 0, false
+}
+
+// ollamaTimeout returns the per-request HTTP timeout for Ollama: LOOM_OLLAMA_TIMEOUT, else an
+// explicit LOOM_HTTP_TIMEOUT, else 0 (none). A local model can generate for many minutes before
+// the non-streamed /api/chat sends headers, so there is no default whole-request limit; the run
+// deadline (deadline_ms) and Ctrl-C still bound it.
+func ollamaTimeout() time.Duration {
+	if d, ok := envTimeout("LOOM_OLLAMA_TIMEOUT"); ok {
+		return d
+	}
+	d, _ := envTimeout("LOOM_HTTP_TIMEOUT")
+	return d
 }
 
 // isOpenAIReasoningModel reports o-series and gpt-5 models, which take
@@ -351,12 +370,12 @@ func doJSONPost(ctx context.Context, client *http.Client, endpoint string, heade
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("%s", RedactSecret(err.Error(), secret))
+			return nil, &TransportError{Msg: RedactSecret(err.Error(), secret)}
 		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 		resp.Body.Close()
 		if err != nil {
-			return nil, fmt.Errorf("%s", RedactSecret(err.Error(), secret))
+			return nil, &TransportError{Msg: RedactSecret(err.Error(), secret)}
 		}
 		if int64(len(body)) > maxResponseBytes {
 			return nil, fmt.Errorf("response from %s exceeds %d bytes", endpoint, maxResponseBytes)
@@ -406,9 +425,27 @@ func doJSONPost(ctx context.Context, client *http.Client, endpoint string, heade
 		if isContextOverflow(resp.StatusCode, body) {
 			return nil, &ContextOverflowError{Status: resp.StatusCode, Msg: msg}
 		}
+		if retryableStatus(resp.StatusCode) {
+			return nil, &StatusError{Status: resp.StatusCode, Msg: msg}
+		}
 		return nil, fmt.Errorf("%s", msg)
 	}
 }
+
+// StatusError is an HTTP 429 or 5xx response that survived the retry schedule. It is one of the
+// outage errors a Fallback provider may switch on.
+type StatusError struct {
+	Status int
+	Msg    string
+}
+
+func (e *StatusError) Error() string { return e.Msg }
+
+// TransportError means no HTTP response arrived (connection refused or reset, DNS failure, request
+// timeout) or the body could not be read. It is one of the outage errors a Fallback may switch on.
+type TransportError struct{ Msg string }
+
+func (e *TransportError) Error() string { return e.Msg }
 
 // AuthError is an operator-side credential failure (HTTP 401/403); the model
 // cannot fix it, so the engine maps it to exit 2 rather than a task failure.
@@ -509,7 +546,12 @@ func ResolveProviderNamePHI(name string, ollamaUp func() bool, phi bool) (string
 		return "ollama", nil
 	}
 	return "", fmt.Errorf("no model provider configured: set one of ANTHROPIC_API_KEY, GEMINI_API_KEY (or GOOGLE_API_KEY), OPENAI_API_KEY in the environment " +
-		"(or the optional Nexus token file ~/.config/nexus/tokens.env), start Ollama, or pass --provider/LOOM_PROVIDER")
+		"(or pass --token-file PATH), start Ollama, or pass --provider/LOOM_PROVIDER")
+}
+
+// newOllamaHTTPClient is the Ollama client: no timeout unless ollamaTimeout() sets one.
+func newOllamaHTTPClient() *http.Client {
+	return &http.Client{Timeout: ollamaTimeout()}
 }
 
 // newHTTPClient returns the standard provider HTTP client using httpTimeout().

@@ -143,7 +143,7 @@ func ResolveBudgets(spec TaskSpec, opts RunOptions, prov providers.Provider) (Re
 
 	src := map[string]string{}
 
-	// 1. max_output_tokens: flag > spec > file > LOOM_MAX_OUTPUT_TOKENS > 8192
+	// 1. max_output_tokens: flag > spec > file > LOOM_MAX_OUTPUT_TOKENS > 8192 (ollama: num_ctx, 32768)
 	maxOutput := providers.DefaultMaxOutputTokens
 	src["max_output_tokens"] = "default"
 	if envOut := resolveEnvPositiveInt("LOOM_MAX_OUTPUT_TOKENS"); envOut > 0 {
@@ -161,6 +161,13 @@ func ResolveBudgets(spec TaskSpec, opts RunOptions, prov providers.Provider) (Re
 	if opts.BudgetOverrides.MaxOutputTokens != nil && *opts.BudgetOverrides.MaxOutputTokens > 0 {
 		maxOutput = *opts.BudgetOverrides.MaxOutputTokens
 		src["max_output_tokens"] = "flag"
+	}
+
+	// Ollama counts thinking tokens against num_predict, so the 8192 default starves the
+	// answer of a thinking model: with nothing configured, use the context size. Any explicit
+	// source above still wins.
+	if src["max_output_tokens"] == "default" && canonicalProviderName(providerName) == "ollama" {
+		maxOutput = providers.OllamaNumCtx
 	}
 
 	// 2. reserve_tokens: flag > spec > file > 0 (unset)
@@ -241,4 +248,27 @@ func ResolveBudgets(spec TaskSpec, opts RunOptions, prov providers.Provider) (Re
 		KeepRecentTokens: keepRecentTokens,
 		Source:           src,
 	}, nil
+}
+
+// clampBudgetsOnSwitch re-resolves the budgets for the provider a Fallback switched to and returns the
+// smaller max_output_tokens and compaction_at of the current and the fallback values. Budgets only
+// tighten: a switch never raises a cap. The result (or the resolve error) is added to ev for the trace.
+func clampBudgetsOnSwitch(spec TaskSpec, opts RunOptions, prov providers.Provider, e providers.SwitchEvent,
+	maxOutput, compactionAt int, ev map[string]any) (int, int) {
+	o := opts
+	o.ProviderName, o.ModelName = e.ToProvider, e.ToModel
+	nb, err := ResolveBudgets(spec, o, prov)
+	if err != nil {
+		ev["budgets_error"] = err.Error()
+		return maxOutput, compactionAt
+	}
+	if nb.MaxOutputTokens > 0 && (maxOutput <= 0 || nb.MaxOutputTokens < maxOutput) {
+		maxOutput = nb.MaxOutputTokens
+	}
+	if nb.CompactionAt > 0 && (compactionAt <= 0 || nb.CompactionAt < compactionAt) {
+		compactionAt = nb.CompactionAt
+	}
+	ev["max_output_tokens"] = maxOutput
+	ev["compaction_at"] = compactionAt
+	return maxOutput, compactionAt
 }

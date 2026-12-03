@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -250,5 +251,51 @@ func TestBudgetsLookupGoogleAgentPlatformOpenAI(t *testing.T) {
 	}
 	if b2.CompactionAt != 1015808 || b2.Source["compaction_at"] != "file" {
 		t.Fatalf("unexpected alias budgets: %+v", b2)
+	}
+}
+
+func TestResolveBudgetsOllamaDefaultsToNumCtx(t *testing.T) {
+	t.Setenv("LOOM_MAX_OUTPUT_TOKENS", "")
+	prov := &providers.OllamaProvider{Model: "qwen3:4b"}
+	b, err := ResolveBudgets(TaskSpec{Instruction: "x"}, RunOptions{}, prov)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.MaxOutputTokens != providers.OllamaNumCtx || b.Source["max_output_tokens"] != "default" {
+		t.Fatalf("ollama default should be num_ctx: %+v", b)
+	}
+	// Other providers keep the 8192 default.
+	b, err = ResolveBudgets(TaskSpec{Instruction: "x"}, RunOptions{ProviderName: "anthropic"}, nil)
+	if err != nil || b.MaxOutputTokens != providers.DefaultMaxOutputTokens {
+		t.Fatalf("anthropic default: %+v %v", b, err)
+	}
+	// Every explicit source still wins on ollama.
+	t.Setenv("LOOM_MAX_OUTPUT_TOKENS", "4096")
+	b, _ = ResolveBudgets(TaskSpec{Instruction: "x"}, RunOptions{}, prov)
+	if b.MaxOutputTokens != 4096 || b.Source["max_output_tokens"] != "env" {
+		t.Fatalf("env: %+v", b)
+	}
+	t.Setenv("LOOM_MAX_OUTPUT_TOKENS", "")
+	spec := TaskSpec{Instruction: "x", Constraints: TaskConstraints{MaxOutputTokens: 2048}}
+	b, _ = ResolveBudgets(spec, RunOptions{}, prov)
+	if b.MaxOutputTokens != 2048 || b.Source["max_output_tokens"] != "spec" {
+		t.Fatalf("spec: %+v", b)
+	}
+}
+
+func TestRunStartRecordsOpenWrappers(t *testing.T) {
+	for _, tc := range []struct {
+		open []string
+		want []any
+	}{{nil, []any{}}, {[]string{"make", "npm"}, []any{"make", "npm"}}} {
+		pol := policy.DefaultPolicyConfig(t.TempDir())
+		pol.OpenWrappers = tc.open
+		mock := providers.NewScriptedMockProvider(providers.Response{Content: "ok", RawStopReason: "stop"})
+		var buf bytes.Buffer
+		RunTaskWithOptions(context.Background(), TaskSpec{Instruction: "x"}, pol, mock, trace.NewWriter(&buf), RunOptions{})
+		rs := traceEvents(t, &buf)[0]
+		if rs["t"] != "run_start" || !reflect.DeepEqual(rs["open_wrappers"], tc.want) {
+			t.Errorf("open=%v: run_start open_wrappers = %#v", tc.open, rs["open_wrappers"])
+		}
 	}
 }

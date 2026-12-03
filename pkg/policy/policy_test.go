@@ -311,3 +311,87 @@ func TestEvalHintSaysOneScriptCanLoop(t *testing.T) {
 		t.Errorf("evalHint lacks the loop-in-one-script guidance: %q", evalHint)
 	}
 }
+
+func TestOpenWrapperPolicy(t *testing.T) {
+	fakeBins(t, "make", "npm", "npx", "uvx", "bash", "sudo")
+	ws := t.TempDir()
+	cfg := DefaultPolicyConfig(ws)
+	cfg.AllowCommands = [][]string{{"make", "test"}, {"npm", "test"}, {"bash"}, {"sudo"}}
+
+	// Closed by default, even with an allowlisted prefix.
+	if err := ValidateCommandArgv([]string{"make", "test"}, cfg); !IsViolation(err) {
+		t.Fatalf("make without open-wrapper must be refused, got %v", err)
+	}
+
+	// Opened by exact name: allowed only for an allowlisted prefix.
+	cfg.OpenWrappers = []string{"make"}
+	if err := ValidateCommandArgv([]string{"make", "test"}, cfg); err != nil {
+		t.Errorf("make test with open-wrapper make: %v", err)
+	}
+	if err := ValidateCommandArgv([]string{"make", "deploy"}, cfg); !IsViolation(err) {
+		t.Errorf("make deploy is not an allowlisted prefix, got %v", err)
+	}
+	// Inline-eval style args stay refused for an opened wrapper.
+	for _, argv := range [][]string{{"make", "test", "-c", "x"}, {"make", "test", "--eval", "x"}, {"make", "test", "$(id)"}} {
+		cfg.AllowCommands = append(cfg.AllowCommands, []string{"make"})
+		if err := ValidateCommandArgv(argv, cfg); !IsViolation(err) {
+			t.Errorf("%v must stay refused, got %v", argv, err)
+		}
+	}
+	// Opening make does not open npm; the allow-cmd for npm alone never opens it.
+	if err := ValidateCommandArgv([]string{"npm", "test"}, cfg); !IsViolation(err) {
+		t.Errorf("npm must stay closed when only make is opened, got %v", err)
+	}
+	// Full path still resolves to the exact base name.
+	if err := ValidateCommandArgv([]string{"/usr/bin/npx", "x"}, cfg); !IsViolation(err) {
+		t.Errorf("npx must be refused, got %v", err)
+	}
+
+	// Always-closed names are refused even when named in OpenWrappers.
+	cfg.OpenWrappers = ClosedWrappers()
+	for _, n := range ClosedWrappers() {
+		if err := ValidateCommandArgv([]string{n, "x"}, cfg); !IsViolation(err) {
+			t.Errorf("%s must stay closed, got %v", n, err)
+		}
+	}
+	// A glob never opens anything.
+	cfg.OpenWrappers = []string{"*", "m*"}
+	if err := ValidateCommandArgv([]string{"make", "test"}, cfg); !IsViolation(err) {
+		t.Errorf("glob must not open make, got %v", err)
+	}
+}
+
+func TestValidateOpenWrappers(t *testing.T) {
+	if err := ValidateOpenWrappers([]string{"make", "npm", "npx", "uvx"}); err != nil {
+		t.Errorf("openable names: %v", err)
+	}
+	for _, n := range ClosedWrappers() {
+		err := ValidateOpenWrappers([]string{n})
+		if err == nil || !strings.Contains(err.Error(), "always closed") {
+			t.Errorf("%s: want always-closed error, got %v", n, err)
+		}
+	}
+	for _, n := range []string{"cargo", "ma*", "*", ""} {
+		err := ValidateOpenWrappers([]string{n})
+		if err == nil || !strings.Contains(err.Error(), "unknown wrapper") {
+			t.Errorf("%q: want unknown-wrapper error, got %v", n, err)
+		}
+	}
+}
+
+func TestEffectiveOpenWrappersLayers(t *testing.T) {
+	task := []string{"make", "npm"}
+	t.Setenv("LOOM_GLOBAL_OPEN_WRAPPERS", "")
+	t.Setenv("LOOM_AGENT_OPEN_WRAPPERS", "")
+	if got := EffectiveOpenWrappers(task); len(got) != 2 {
+		t.Errorf("unset layers must not restrict, got %v", got)
+	}
+	t.Setenv("LOOM_GLOBAL_OPEN_WRAPPERS", "make, uvx")
+	if got := EffectiveOpenWrappers(task); len(got) != 1 || got[0] != "make" {
+		t.Errorf("global layer: got %v", got)
+	}
+	t.Setenv("LOOM_AGENT_OPEN_WRAPPERS", "npm")
+	if got := EffectiveOpenWrappers(task); len(got) != 0 {
+		t.Errorf("global and agent intersect to nothing, got %v", got)
+	}
+}

@@ -201,6 +201,18 @@ func BuiltinSchemas() []ToolSchema {
 			},
 		},
 		{
+			Name: "fetch_url",
+			Description: "Fetch one web page as text: https GET only, to a host the user named (--allow-fetch); redirects are re-checked against the same list; " +
+				"no cookies or credentials; non-text content is refused; the response is capped at the tool result size. Enabled only when the user names a domain.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"url": map[string]any{"type": "string", "description": "absolute https URL on an allowed host"},
+				},
+				"required": []string{"url"},
+			},
+		},
+		{
 			Name:        "job_kill",
 			Description: "Kill a background job's process group.",
 			Parameters: map[string]any{
@@ -375,6 +387,8 @@ func Execute(ctx context.Context, name string, args map[string]any, cfg *policy.
 		rawOut, meta, vkind, err = execRunScript(ctx, args, cfg)
 	case "run_readonly":
 		rawOut, meta, err = execReadonly(ctx, args, cfg)
+	case "fetch_url":
+		rawOut, err = execFetchURL(ctx, args, cfg)
 	case "job_start":
 		rawOut, err = execJobStart(args, cfg)
 	case "job_status":
@@ -454,7 +468,7 @@ func splitHeadTail(raw string, maxBytes int) (head, tail string, dropped int) {
 func clampResult(raw string, isErr bool, maxBytes int) ToolResult {
 	bytesRaw := len(raw)
 	if maxBytes <= 0 {
-		maxBytes = 16384
+		maxBytes = policy.DefaultToolResultBytes
 	}
 	if bytesRaw <= maxBytes {
 		return ToolResult{
@@ -768,17 +782,12 @@ const (
 )
 
 // scrubSubprocessEnv filters env to the allowlist plus the optional passEnv extras.
-func scrubSubprocessEnv(env []string, argv0 string, passEnv ...string) []string {
+func scrubSubprocessEnv(env []string, passEnv ...string) []string {
 	out := make([]string, 0, len(env)+2)
 	for _, kv := range env {
 		key, _, _ := strings.Cut(kv, "=")
 		if envPassed(key, passEnv) {
 			out = append(out, kv)
-		}
-	}
-	if filepath.Base(argv0) == "ikb" {
-		if tok := policy.ResolveAPIKey("IKB_MCP_TOKEN", "IKB_API_TOKEN"); tok != "" {
-			out = append(out, "IKB_MCP_TOKEN="+tok, "IKB_API_TOKEN="+tok)
 		}
 	}
 	return out
@@ -893,7 +902,7 @@ func execRunCommand(ctx context.Context, args map[string]any, cfg *policy.Policy
 		timeoutSec = 30
 	}
 	timeoutSec = clampRunTimeout(timeoutSec, cfg)
-	env := scrubSubprocessEnv(os.Environ(), argv[0], cfg.PassEnv...)
+	env := scrubSubprocessEnv(os.Environ(), cfg.PassEnv...)
 	return runChild(ctx, resolved, argv, wsReal, env, timeoutSec, maxRunOutput)
 }
 
