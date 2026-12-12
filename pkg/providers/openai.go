@@ -86,12 +86,20 @@ func NewOpenAIProvider(baseURL, apiKey, model string, phiMode bool) *OpenAIProvi
 		model = envModelOr("gpt-4o-mini")
 	}
 	return &OpenAIProvider{
-		BaseURL: strings.TrimRight(baseURL, "/"),
-		APIKey:  apiKey,
-		Model:   model,
-		PHIMode: phiMode,
-		Client:  newHTTPClient(),
+		BaseURL:   strings.TrimRight(baseURL, "/"),
+		APIKey:    apiKey,
+		Model:     model,
+		PHIMode:   phiMode,
+		Client:    newOpenAIHTTPClient(baseURL),
+		ExtraBody: envJSONObject("LOOM_EXTRA_BODY"),
 	}
+}
+
+// selfHosted reports whether p talks to a self-hosted server (loopback or private base URL, no
+// fixed cloud Endpoint): sglang, vLLM, llama.cpp. Those get the model card's sampling defaults
+// and have reasoning_content resent; cloud endpoints keep the previous request shape.
+func (p *OpenAIProvider) selfHosted() bool {
+	return p.Endpoint == "" && IsLocalEndpoint(p.BaseURL)
 }
 
 func (p *OpenAIProvider) Chat(ctx context.Context, prefix compact.PrefixHeader, msgs []compact.Message, maxTokens int) (Response, error) {
@@ -109,10 +117,17 @@ func (p *OpenAIProvider) Chat(ctx context.Context, prefix compact.PrefixHeader, 
 		"role":    "system",
 		"content": prefix.RenderSystemBlock(),
 	})
+	selfHosted := p.selfHosted()
 	for _, m := range msgs {
 		entry := map[string]any{
 			"role":    m.Role,
 			"content": m.Content,
+		}
+		// Thinking models' chat templates (Qwen3.x) re-render the reasoning of the assistant
+		// turns since the last user message, so the model keeps its plan across tool calls.
+		// Cloud APIs may refuse the field on input (DeepSeek), so only self-hosted servers get it.
+		if selfHosted && m.Role == "assistant" && m.Reasoning != "" {
+			entry["reasoning_content"] = m.Reasoning
 		}
 		if m.Role == "tool" && m.ToolCallID != "" {
 			entry["tool_call_id"] = m.ToolCallID
@@ -157,7 +172,9 @@ func (p *OpenAIProvider) Chat(ctx context.Context, prefix compact.PrefixHeader, 
 		payload["max_completion_tokens"] = maxTokens
 	} else {
 		payload["max_tokens"] = maxTokens
-		if p.ExtraBody == nil {
+		// Self-hosted servers apply the model's generation_config (the model card's sampling);
+		// greedy decoding degrades thinking models and makes them repeat.
+		if p.ExtraBody == nil && !selfHosted {
 			payload["temperature"] = 0.0
 		}
 	}
@@ -190,8 +207,10 @@ func (p *OpenAIProvider) Chat(ctx context.Context, prefix compact.PrefixHeader, 
 		Choices []struct {
 			FinishReason string `json:"finish_reason"`
 			Message      struct {
-				Content   string `json:"content"`
-				ToolCalls []struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"` // sglang, vLLM < 0.10, DeepSeek
+				Reasoning        string `json:"reasoning"`         // newer vLLM, OpenRouter
+				ToolCalls        []struct {
 					ID       string `json:"id"`
 					Function struct {
 						Name      string `json:"name"`
@@ -232,8 +251,18 @@ func (p *OpenAIProvider) Chat(ctx context.Context, prefix compact.PrefixHeader, 
 			Arguments: args,
 		})
 	}
+	// Reasoning is kept only where it will be resent (self-hosted), so cloud runs carry no
+	// unused thinking text in their context or estimates.
+	var reasoning string
+	if selfHosted {
+		reasoning = choice.Message.ReasoningContent
+		if reasoning == "" {
+			reasoning = choice.Message.Reasoning
+		}
+	}
 	return Response{
 		Content:         choice.Message.Content,
+		Reasoning:       reasoning,
 		ToolCalls:       tcs,
 		StopReason:      NormalizeStopReason(choice.FinishReason, tcs),
 		RawStopReason:   choice.FinishReason,

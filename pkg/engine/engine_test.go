@@ -556,7 +556,7 @@ func TestKeepToolResultsOffByDefault(t *testing.T) {
 }
 
 func TestDefaultSystemPromptSaysBatchToolCalls(t *testing.T) {
-	if !strings.Contains(defaultSystemPrompt, "several tool calls in one turn") || !strings.Contains(defaultSystemPrompt, "batch independent reads") {
+	if !strings.Contains(defaultSystemPrompt, "several tool calls in one turn") || !strings.Contains(defaultSystemPrompt, "read_file call with paths") {
 		t.Errorf("default system prompt lacks the batching guidance: %q", defaultSystemPrompt)
 	}
 }
@@ -617,4 +617,47 @@ func containsName(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+func TestAssistantReasoningIsKeptForTheNextTurn(t *testing.T) {
+	ws := t.TempDir()
+	first := toolCallResp("1", "list_dir", map[string]any{"path": "."})
+	first.Reasoning = "plan: list, then answer"
+	mock := providers.NewScriptedMockProvider(first, providers.Response{Content: "done", RawStopReason: "stop"})
+	spec := TaskSpec{TaskID: "t", Instruction: "go", Constraints: TaskConstraints{MaxTurns: 4}}
+	if res := RunTask(context.Background(), spec, policy.DefaultPolicyConfig(ws), mock, trace.NewWriter(&bytes.Buffer{})); res.ExitCode != policy.ExitOK {
+		t.Fatalf("got %d %s", res.ExitCode, res.Status)
+	}
+	last := mock.RecordedMsgs[len(mock.RecordedMsgs)-1]
+	for _, m := range last {
+		if m.Role == "assistant" && m.Reasoning == "plan: list, then answer" {
+			return
+		}
+	}
+	t.Fatalf("second call lacks the first turn's reasoning: %+v", last)
+}
+
+func TestReadFilePathsTracesCountOnly(t *testing.T) {
+	ws := t.TempDir()
+	for _, f := range []string{"a.md", "b.md"} {
+		if err := os.WriteFile(filepath.Join(ws, f), []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mock := providers.NewScriptedMockProvider(
+		toolCallResp("1", "read_file", map[string]any{"paths": []any{"secretname-a.md", "*.md"}}),
+		providers.Response{Content: "done", RawStopReason: "stop"},
+	)
+	var buf bytes.Buffer
+	spec := TaskSpec{TaskID: "t", Instruction: "go", Constraints: TaskConstraints{MaxTurns: 4}}
+	if res := RunTask(context.Background(), spec, policy.DefaultPolicyConfig(ws), mock, trace.NewWriter(&buf)); res.ExitCode != policy.ExitOK {
+		t.Fatalf("got %d %s", res.ExitCode, res.Status)
+	}
+	tr := buf.String()
+	if !strings.Contains(tr, `"paths_n":2`) {
+		t.Errorf("trace lacks paths_n:\n%s", tr)
+	}
+	if strings.Contains(tr, "secretname") {
+		t.Errorf("trace leaks a path name:\n%s", tr)
+	}
 }

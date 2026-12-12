@@ -126,12 +126,36 @@ func TestHTTPTimeoutEnv(t *testing.T) {
 	if httpTimeout() != 600*time.Second {
 		t.Fatal("fallback")
 	}
-	if NewOpenAIProvider("http://127.0.0.1:1", "k", "m", false).Client.Timeout != 600*time.Second {
-		t.Fatal("provider should use fallback timeout")
+	if NewOpenAIProvider("https://api.openai.com", "k", "m", false).Client.Timeout != 600*time.Second {
+		t.Fatal("cloud provider should use fallback timeout")
 	}
 	t.Setenv("LOOM_HTTP_TIMEOUT", "3s")
 	if NewAnthropicProvider("", "k", "m", false).Client.Timeout != 3*time.Second {
 		t.Fatal("provider should pick up env timeout")
+	}
+}
+
+// A self-hosted OpenAI-compatible server (sglang, vLLM) gets no default timeout: a non-streamed
+// reasoning generation can take longer than 600 s before headers arrive.
+func TestOpenAISelfHostedTimeout(t *testing.T) {
+	t.Setenv("LOOM_HTTP_TIMEOUT", "")
+	t.Setenv("OPENAI_BASE_URL", "")
+	for _, u := range []string{"http://127.0.0.1:30000", "http://localhost:8000", "http://10.1.2.3:8000"} {
+		if got := NewOpenAIProvider(u, "k", "m", false).Client.Timeout; got != 0 {
+			t.Fatalf("%s: timeout %v, want none", u, got)
+		}
+	}
+	t.Setenv("OPENAI_BASE_URL", "http://127.0.0.1:30000")
+	if got := NewOpenAIProvider("", "k", "m", false).Client.Timeout; got != 0 {
+		t.Fatalf("OPENAI_BASE_URL local: timeout %v, want none", got)
+	}
+	t.Setenv("OPENAI_BASE_URL", "")
+	if got := NewOpenAIProvider("", "k", "m", false).Client.Timeout; got != 600*time.Second {
+		t.Fatalf("default api.openai.com: timeout %v, want 600s", got)
+	}
+	t.Setenv("LOOM_HTTP_TIMEOUT", "1800")
+	if got := NewOpenAIProvider("http://127.0.0.1:30000", "k", "m", false).Client.Timeout; got != 1800*time.Second {
+		t.Fatalf("explicit LOOM_HTTP_TIMEOUT: timeout %v, want 1800s", got)
 	}
 }
 
@@ -162,7 +186,9 @@ func TestOpenAIWire(t *testing.T) {
 	if path != "/v1/chat/completions" || hdr.Get("Authorization") != "Bearer sk-x" {
 		t.Fatalf("path=%s auth=%s", path, hdr.Get("Authorization"))
 	}
-	if body["max_tokens"] != float64(300) || body["temperature"] != float64(0) || body["max_completion_tokens"] != nil {
+	// The test server is on loopback, so this is the self-hosted shape: no forced temperature
+	// (TestOpenAICloudKeepsGreedyTemperature covers the cloud shape).
+	if _, hasTemp := body["temperature"]; body["max_tokens"] != float64(300) || hasTemp || body["max_completion_tokens"] != nil {
 		t.Fatalf("classic shape wrong: %v", body)
 	}
 	if body["model"] != "gpt-4o" || body["messages"].([]any)[0].(map[string]any)["role"] != "system" {

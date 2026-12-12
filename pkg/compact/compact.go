@@ -57,6 +57,11 @@ type Message struct {
 	ToolCallID string     `json:"tool_call_id,omitempty"`
 	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
 
+	// Reasoning is the thinking text a local thinking model returned with this assistant
+	// message (OpenAI-compatible reasoning_content). Providers that support it resend it on
+	// later turns; compaction drops it before folding any tool result.
+	Reasoning string `json:"reasoning,omitempty"`
+
 	// Elided marks a tool message whose content was replaced by an elision or fold
 	// placeholder. Tracked by flag, never by content prefix, so tool output that happens
 	// to start with a placeholder prefix is still reduced.
@@ -70,11 +75,13 @@ type Message struct {
 
 // CompactionStats reports token usage before and after pre-send compaction (Invariant I3).
 type CompactionStats struct {
-	Compacted    bool   `json:"compacted"`
-	FoldedCount  int    `json:"folded_count"`
-	TokensBefore int    `json:"tokens_before"`
-	TokensAfter  int    `json:"tokens_after"`
-	PrefixHash   string `json:"prefix_hash"`
+	Compacted   bool `json:"compacted"`
+	FoldedCount int  `json:"folded_count"`
+	// ReasoningDropped counts assistant messages whose Reasoning was dropped (before folding).
+	ReasoningDropped int    `json:"reasoning_dropped,omitempty"`
+	TokensBefore     int    `json:"tokens_before"`
+	TokensAfter      int    `json:"tokens_after"`
+	PrefixHash       string `json:"prefix_hash"`
 }
 
 // EstimateTokens returns a deterministic token estimate: max(1, len(s)/4).
@@ -89,6 +96,9 @@ func EstimateTokens(s string) int {
 // EstimateMessageTokens estimates tokens for a single Message including any tool calls.
 func EstimateMessageTokens(m Message) int {
 	total := EstimateTokens(m.Role) + EstimateTokens(m.Content)
+	if m.Reasoning != "" {
+		total += EstimateTokens(m.Reasoning)
+	}
 	if len(m.ToolCalls) > 0 {
 		raw, _ := json.Marshal(m.ToolCalls)
 		total += EstimateTokens(string(raw))
@@ -230,6 +240,22 @@ func CompactMessagesWithOptions(prefix PrefixHeader, msgs []Message, opts Compac
 	}
 
 	target := opts.EffectiveTarget()
+	// Old reasoning goes first: it is the model's own scratch text, cheaper to lose than any
+	// tool result. Oldest first, outside the recent window, stopping at the target like folding.
+	dropReasoning := func(limit int) {
+		for i := 0; i < limit; i++ {
+			if !opts.Force && target > 0 && scaledTotal(out) <= target {
+				break
+			}
+			if out[i].Role != "assistant" || out[i].Reasoning == "" {
+				continue
+			}
+			out[i].Reasoning = ""
+			stats.Compacted = true
+			stats.ReasoningDropped++
+		}
+	}
+	dropReasoning(cutoff)
 	foldRange := func(limit int) {
 		for i := 0; i < limit; i++ {
 			if !opts.Force && target > 0 && scaledTotal(out) <= target {
@@ -250,8 +276,15 @@ func CompactMessagesWithOptions(prefix PrefixHeader, msgs []Message, opts Compac
 	}
 
 	foldRange(cutoff)
-	if opts.Force && !stats.Compacted && cutoff < len(out)-1 {
+	if opts.Force && stats.FoldedCount == 0 && cutoff < len(out)-1 {
+		dropReasoning(len(out) - 1)
 		foldRange(len(out) - 1)
+	}
+	// Last resort before over-budget: reasoning inside the recent window, the latest turn
+	// included. One thinking turn can fill most of the budget by itself (Qwen3.8-27B: 25k
+	// reasoning tokens against a 28k budget), and losing scratch text beats ending the run.
+	if target > 0 && scaledTotal(out) > target {
+		dropReasoning(len(out))
 	}
 
 	stats.TokensAfter = scaledTotal(out)

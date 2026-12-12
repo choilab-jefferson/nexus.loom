@@ -374,7 +374,7 @@ const DefaultTurnWarning = 5
 const defaultSystemPrompt = `You are Loom, the Nexus bounded single-agent leaf execution harness.
 Operate strictly within the workspace policy. Use built-in tools to inspect, edit, and verify code.
 If a task exceeds local capability or permissions, call the escalate tool.
-You may issue several tool calls in one turn: batch independent reads (several read_file calls) together instead of one per turn.
+Batch reads: one read_file call with paths (globs allowed) reads several files; issue several tool calls in one turn.
 There is no shell: commands are argv lists (no pipes, ;, &&, sh -c, bash, python -c). Put multi-step or throwaway logic in run_script with a workspace-relative path; helper scripts go in .loom/tmp/ and are removed automatically.`
 
 // wireHash hashes the bytes providers actually send: the rendered system block plus the live
@@ -822,6 +822,9 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 				"target_tokens": compact.TargetTokensFor(maxContextTokens),
 				"folded":        cStats.FoldedCount,
 			}
+			if cStats.ReasoningDropped > 0 {
+				ev["reasoning_dropped"] = cStats.ReasoningDropped
+			}
 			if spec.Constraints.Compaction == CompactionSummarize {
 				so := rollingSummary(ctx, prov, prefix, preCompact, msgs, cStats.TokensAfter, maxContextTokens, maxOutput, summaryOff)
 				msgs, cStats.TokensAfter = so.Msgs, so.TokensAfter
@@ -914,7 +917,7 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 				msgs = reinjectAfterCompaction(ctx, spec, pol, traceWriter, msgs, turn)
 			}
 			lastProviderPromptTokens = 0
-			_ = traceWriter.Emit(map[string]any{
+			oev := map[string]any{
 				"t":             "compaction",
 				"reason":        "overflow",
 				"mode":          CompactionFold,
@@ -922,7 +925,11 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 				"tokens_after":  oStats.TokensAfter,
 				"target_tokens": compact.TargetTokensFor(maxContextTokens),
 				"folded":        oStats.FoldedCount,
-			})
+			}
+			if oStats.ReasoningDropped > 0 {
+				oev["reasoning_dropped"] = oStats.ReasoningDropped
+			}
+			_ = traceWriter.Emit(oev)
 			resp, err = prov.Chat(ctx, prefix, msgs, maxOutput)
 			if err != nil && ctx.Err() != nil {
 				return ctxResult(ctx, st, turn, frozenHash, compactions)
@@ -1134,6 +1141,7 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 			Role:      "assistant",
 			Content:   resp.Content,
 			ToolCalls: resp.ToolCalls,
+			Reasoning: resp.Reasoning,
 		})
 
 		if len(resp.ToolCalls) == 0 {
@@ -1230,6 +1238,11 @@ func runTask(ctx context.Context, spec TaskSpec, pol *policy.PolicyConfig, prov 
 			}
 			if tc.Name == "fetch_url" {
 				callEv["host"] = tools.FetchHost(tc.Arguments) // host only, never the path or query
+			}
+			if tc.Name == "read_file" {
+				if n := tools.ReadPathsCount(tc.Arguments); n > 0 {
+					callEv["paths_n"] = n // how many paths/globs were asked for, never the names
+				}
 			}
 			_ = traceWriter.Emit(callEv)
 			callKey := tc.Name + "\x00" + argsHash

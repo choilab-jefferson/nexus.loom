@@ -119,6 +119,9 @@ type Response struct {
 	ReasoningTokens int    `json:"reasoning_tokens,omitempty"`
 	Model           string `json:"model"`
 	Provider        string `json:"provider"`
+	// Reasoning is the thinking text returned next to the content (OpenAI-compatible local
+	// servers: reasoning_content or reasoning). The engine keeps it on the assistant message.
+	Reasoning string `json:"reasoning,omitempty"`
 }
 
 // Provider is the single-turn model inference interface for Loom v0.1.
@@ -552,6 +555,25 @@ func ResolveProviderNamePHI(name string, ollamaUp func() bool, phi bool) (string
 // newOllamaHTTPClient is the Ollama client: no timeout unless ollamaTimeout() sets one.
 func newOllamaHTTPClient() *http.Client {
 	return &http.Client{Timeout: ollamaTimeout()}
+}
+
+// selfHostedTimeout is the per-request HTTP timeout for an OpenAI-compatible server on a loopback
+// or private address (sglang, vLLM, llama.cpp): an explicit LOOM_HTTP_TIMEOUT, else 0 (none). Like
+// Ollama, a non-streamed self-hosted reasoning generation sends headers only when it finishes, which
+// can exceed the 600 s cloud default on one GPU (a 27B model writing 20k+ thinking tokens at 20-40
+// tok/s); max_tokens, the run deadline_ms and interrupts still bound it.
+func selfHostedTimeout() time.Duration {
+	d, _ := envTimeout("LOOM_HTTP_TIMEOUT")
+	return d
+}
+
+// newOpenAIHTTPClient picks the OpenAI-compatible client timeout by endpoint: none by default for a
+// self-hosted server (IsLocalEndpoint), httpTimeout() for anything else.
+func newOpenAIHTTPClient(baseURL string) *http.Client {
+	if IsLocalEndpoint(baseURL) {
+		return &http.Client{Timeout: selfHostedTimeout()}
+	}
+	return newHTTPClient()
 }
 
 // newHTTPClient returns the standard provider HTTP client using httpTimeout().

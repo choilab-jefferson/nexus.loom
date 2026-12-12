@@ -65,6 +65,9 @@ var thenReadSchema = map[string]any{"type": "array", "items": map[string]any{"ty
 
 var thenReadLastLineSchema = map[string]any{"type": "boolean", "description": "also read the workspace path printed on the last non-empty output line"}
 
+// maxReadPaths caps the files one read_file {paths} call reads (globs expanded).
+const maxReadPaths = 8
+
 // BuiltinSchemas returns the deterministically sorted built-in tool schemas.
 func BuiltinSchemas() []ToolSchema {
 	schemas := []ToolSchema{
@@ -119,15 +122,16 @@ func BuiltinSchemas() []ToolSchema {
 		},
 		{
 			Name:        "read_file",
-			Description: "Read lines from a file within the workspace scope. Output lines are numbered `N: `; a final `[loom: ...]` line gives the total text-line count (wc -l counts newline characters and is one less when a file has no trailing newline) and is not file content.",
+			Description: "Read lines from a file within the workspace scope. Output lines are numbered `N: `; a final `[loom: ...]` line gives the total text-line count (wc -l counts newline characters and is one less when a file has no trailing newline) and is not file content. For several files in one call use paths.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"end_line":   map[string]any{"type": "integer"},
-					"path":       map[string]any{"type": "string"},
+					"end_line": map[string]any{"type": "integer"},
+					"path":     map[string]any{"type": "string"},
+					"paths": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
+						"description": "paths or globs (stages/*.md) read whole, max 8 files"},
 					"start_line": map[string]any{"type": "integer"},
 				},
-				"required": []string{"path"},
 			},
 		},
 		{
@@ -361,8 +365,9 @@ func Execute(ctx context.Context, name string, args map[string]any, cfg *policy.
 		rawOut string
 		err    error
 		meta   *runMeta
-		vkind  string // recoverable violation seen by a then_read file (the command itself ran)
+		vkind  string // recoverable violation seen by a then_read or read_file {paths} file (the call itself ran)
 	)
+	capBytes := cfg.MaxOutputBytes
 	if len(cfg.ReadonlyCommands) > 0 {
 		switch name {
 		case "write_file", "edit_file", "run_command", "run_script", "job_start":
@@ -372,7 +377,17 @@ func Execute(ctx context.Context, name string, args map[string]any, cfg *policy.
 	}
 	switch name {
 	case "read_file":
-		rawOut, err = execReadFile(args, cfg)
+		if _, multi := args["paths"]; multi {
+			var files int
+			rawOut, files, vkind, err = execReadPaths(args, cfg)
+			if err == nil && files > 1 {
+				// Each file section is already capped like a single read_file result; the whole
+				// result gets that cap once per file read, so 8 small files are not squeezed into one cap.
+				capBytes = policy.ClampToolResultBytes(baseResultCap(cfg) * files)
+			}
+		} else {
+			rawOut, err = execReadFile(args, cfg)
+		}
 	case "list_dir":
 		rawOut, err = execListDir(args, cfg)
 	case "search":
@@ -429,7 +444,7 @@ func Execute(ctx context.Context, name string, args map[string]any, cfg *policy.
 		errMsg := fmt.Sprintf("error: %v", err)
 		return clampResult(errMsg, true, cfg.MaxOutputBytes), nil
 	}
-	res := clampResult(rawOut, false, cfg.MaxOutputBytes)
+	res := clampResult(rawOut, false, capBytes)
 	if meta != nil {
 		res.ExitCode = &meta.exitCode
 		res.TimedOut = meta.timedOut
@@ -570,6 +585,143 @@ func execReadFile(args map[string]any, cfg *policy.PolicyConfig) (string, error)
 	}
 	fmt.Fprintf(&b, "[loom: lines %d-%d of %d; %s]", startLine, endLine, total, status)
 	return b.String(), nil
+}
+
+// baseResultCap is the per-result cap a single tool result gets (max_tool_result_bytes or the default).
+func baseResultCap(cfg *policy.PolicyConfig) int {
+	if cfg.MaxOutputBytes > 0 {
+		return cfg.MaxOutputBytes
+	}
+	return policy.DefaultToolResultBytes
+}
+
+// ReadPathsCount is the number of entries in a read_file call's paths argument (0 = single-path form);
+// the trace records it so adoption can be measured without logging the names.
+func ReadPathsCount(args map[string]any) int {
+	return len(getStringSlice(args, "paths"))
+}
+
+// execReadPaths is read_file {paths}: several workspace paths or glob patterns read whole, in order,
+// each through execReadFile (same confinement, deny/read globs, PHI rules, Seen) under a
+// `--- <path> ---` header, each section capped like a single read_file result. Glob patterns are
+// checked against the workspace before expansion, and matches policy refuses are skipped and counted,
+// never named. An explicit path that is refused contributes read_file's error text, as then_read does;
+// only a fatal violation (PHI mode, deny globs) is returned as err. files is the number of files read.
+func execReadPaths(args map[string]any, cfg *policy.PolicyConfig) (out string, files int, vkind string, err error) {
+	entries := getStringSlice(args, "paths")
+	if p := getString(args, "path"); p != "" {
+		entries = append([]string{p}, entries...)
+	}
+	if len(entries) == 0 {
+		return "", 0, "", &policy.ViolationError{Reason: `read_file needs path or paths: {"path":"a.go"} or {"paths":["a.go","stages/*.md"]}`, Kind: policy.KindMalformed}
+	}
+	noteKind := func(e error) error {
+		kind, ok := policy.ViolationKindOf(e)
+		if !ok {
+			return nil
+		}
+		if !kind.Recoverable() {
+			return e
+		}
+		if vkind == "" {
+			vkind = kind.String()
+		}
+		return nil
+	}
+	type item struct{ path, errText string }
+	var list []item
+	seen := map[string]bool{}
+	skipped := 0
+	add := func(p string) {
+		key := filepath.Clean(p)
+		if !seen[key] {
+			seen[key] = true
+			list = append(list, item{path: p})
+		}
+	}
+	for _, e := range entries {
+		if !strings.ContainsAny(e, "*?[") {
+			add(e)
+			continue
+		}
+		// The pattern itself must be workspace-relative and stay inside it (no absolute path, no ..)
+		// before anything is listed, so a glob cannot reveal names outside the workspace.
+		if clean := filepath.ToSlash(filepath.Clean(e)); filepath.IsAbs(e) || clean == ".." || strings.HasPrefix(clean, "../") {
+			kind := policy.KindPathEscape
+			if cfg.PHIMode {
+				kind = policy.KindFatal
+			}
+			perr := &policy.ViolationError{Reason: fmt.Sprintf("glob pattern %q must be workspace-relative without .. (file tools reach only the workspace)", e), Kind: kind}
+			if fatal := noteKind(perr); fatal != nil {
+				return "", 0, "", fatal
+			}
+			list = append(list, item{path: e, errText: fmt.Sprintf("error: %v", perr)})
+			continue
+		}
+		matches, gerr := filepath.Glob(filepath.Join(cfg.Workspace, e))
+		if gerr != nil {
+			list = append(list, item{path: e, errText: fmt.Sprintf("error: bad glob pattern: %v", gerr)})
+			continue
+		}
+		n := 0
+		for _, m := range matches {
+			if fi, serr := os.Stat(m); serr != nil || fi.IsDir() {
+				continue
+			}
+			rel, rerr := filepath.Rel(cfg.Workspace, m)
+			if rerr != nil {
+				skipped++
+				continue
+			}
+			if _, perr := policy.ResolveScopedPath(cfg.Workspace, rel, false, cfg); perr != nil {
+				skipped++ // denied or out of scope: skipped without naming it or ending the run
+				continue
+			}
+			add(rel)
+			n++
+		}
+		if n == 0 {
+			list = append(list, item{path: e, errText: "error: no readable files match this pattern"})
+		}
+	}
+	sectionCap := baseResultCap(cfg)
+	var b strings.Builder
+	var notRead []string
+	for _, it := range list {
+		if it.errText != "" {
+			fmt.Fprintf(&b, "--- %s ---\n%s\n", it.path, it.errText)
+			continue
+		}
+		if files >= maxReadPaths {
+			notRead = append(notRead, it.path)
+			continue
+		}
+		files++
+		fmt.Fprintf(&b, "--- %s ---\n", it.path)
+		content, rerr := execReadFile(map[string]any{"path": it.path}, cfg)
+		if rerr != nil {
+			if fatal := noteKind(rerr); fatal != nil {
+				return "", 0, "", fatal
+			}
+			fmt.Fprintf(&b, "error: %v\n", rerr)
+			continue
+		}
+		b.WriteString(clampResult(content, false, sectionCap).Output)
+		b.WriteString("\n")
+	}
+	if len(notRead) > 0 {
+		names := notRead
+		more := ""
+		if len(names) > 50 {
+			more = fmt.Sprintf(", and %d more", len(names)-50)
+			names = names[:50]
+		}
+		fmt.Fprintf(&b, "[loom: %d more files not read (limit %d per call): %s%s]\n", len(notRead), maxReadPaths, strings.Join(names, ", "), more)
+	}
+	if skipped > 0 {
+		fmt.Fprintf(&b, "[loom: %d glob matches skipped by workspace policy]\n", skipped)
+	}
+	return strings.TrimSuffix(b.String(), "\n"), files, vkind, nil
 }
 
 func execListDir(args map[string]any, cfg *policy.PolicyConfig) (string, error) {
